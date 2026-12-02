@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.4.0 - 2026-12-02
+
+### New
+
+- **Watch a request as it happens.** While Claude works, the panel shows what the request
+  has changed so far as **current turn (in progress)**, marked temporary, and follows each
+  edit. When Claude finishes, the finished request takes its place. It is never reverted,
+  counted or printed by `/vero-diff last`, and a request that has changed nothing yet
+  adds nothing.
+- **Edit a change.** With VeroScritto installed, `[ Edit ]` beside **Ask about this** opens
+  the file in VeroScritto's editor at that change.
+
+### Changed
+
+- A new session starts with the panel closed until you press **Show diff** or type `/vero-diff`; a continued session opens it again if it was open when that session ended.
+- A copy installed from somewhere else offers to remove the marketplace it came from only
+  when that marketplace holds Vero plugins only.
+
+### Fixed
+
+- A /clear no longer shows the cleared conversation as another session.
+- **No git runs inside a submodule or a repository nested in your project.** A change
+  inside one is still named, and now a change to a file that repository ignores counts
+  too.
+- **The saved history is written readable by you alone.** A revert still writes your
+  file with your usual permissions.
+- **A snapshot interrupted mid-way no longer stops the session's later ones.**
+- **`/vero-diff last` and the `turn_diff` tool leave out the files your permission rules
+  keep Claude from reading**, and say how many were left out. The panel still shows them
+  to you.
+- **A file whose name holds a line break no longer stops a snapshot** when it is meant to
+  go through a git filter that is not set up.
+- **A file name holding a control character no longer stops the panel from drawing.**
+- A changed file, a file name or a prompt holding a terminal control code no longer stops
+  the panel from drawing.
+- A file name holding hidden characters - a line break, a text-direction mark - is shown
+  with each one as `<U+...>`, and is never put into your prompt or opened in the editor.
+- `/vero-diff last` keeps a file name holding backticks inside its own block.
+- `[ Edit ]` is offered only while `/vero-scritto` is VeroScritto's own command.
+- A `/vero-diff` command that fails answers in one line.
+- **`uninstall.sh --purge` with no terminal to ask on deletes nothing** unless `-y` is
+  given.
+- `uninstall.sh --purge` leaves a bare repository it did not make, even one named like a
+  history folder in a shared `VERODIFF_DIR`, and names it.
+- A request's changes stay in their own step when Claude Code cannot save the panel's
+  open-or-closed state.
+- A settings line naming a copy that is not installed no longer pauses the plugin.
+- A session, a turn and `/clear` go on even when Claude Code cannot save the plugin's
+  state; `/vero-diff` is always there.
+- A button that cannot do its work says so in a toast; a panel that cannot be drawn and
+  a `turn_diff` call that fails say so in one line, the panel with **Refresh** under it.
+
 ## 1.3.1 - 2026-10-20
 
 ### Changed

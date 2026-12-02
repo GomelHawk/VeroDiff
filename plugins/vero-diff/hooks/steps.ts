@@ -37,7 +37,7 @@ export function parseLog(log: string, turnsBefore = 0): Step[] {
     .filter(Boolean)
     .map(line => {
       const [sha = '', parents = '', when = '', submodules = '', subject = ''] = line.split('\t')
-      return { sha, parent: parents.split(' ')[0] ?? '', when, submodules: submodules.split('\x1f').filter(Boolean), subject }
+      return { sha, parent: parents.split(' ')[0] ?? '', when, submodules: submodules.split('\x1f').filter(Boolean), subject: clean(subject) }
     })
   const turnOf = new Map<string, number>()
   let turn = turnsBefore
@@ -61,8 +61,19 @@ export function parseLog(log: string, turnsBefore = 0): Step[] {
     })
 }
 
-// Code accepts tab and newline as its only control characters.
-export const clean = (s: string) => s.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
+// Code accepts tab and newline as its only control characters; the engine refuses the
+// whole drawing over any other, C1 (U+0080-U+009F) included.
+export const clean = (s: string) => s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
+
+// What no one sees in a file name, or what breaks its line: every control character (a
+// tab and a newline too: no file name holds one), every format character - bidi controls,
+// zero-width characters among them - and line and paragraph separators. A name holding
+// one is drawn with each as `<U+XXXX>`, and is never put in the prompt box or opened in
+// the editor.
+const HIDDEN = /[\p{Cc}\p{Cf}\u2028\u2029]/u
+const HIDDEN_ALL = new RegExp(HIDDEN.source, 'gu')
+export const hasHidden = (text: string) => HIDDEN.test(text)
+export const shown = (text: string) => text.replace(HIDDEN_ALL, ch => `<U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0')}>`)
 
 // A step's `git diff`, one entry per file, its hunks apart: each is drawn in a Code
 // element of its own, which holds at most 10,000 characters.
@@ -151,6 +162,25 @@ export function askAbout(file: FileDiff, hunk: Hunk, step: Step): string {
   if (first === 0) return `About ${file.path} near line ${Math.max(removedAt, 1)} (lines removed ${when}): `
   const lines = first === last ? `line ${first}` : `lines ${first}\u2013${last}`
   return `About ${file.path} ${lines} (changed ${when}): `
+}
+
+// The line Edit opens a hunk at, in the file as it is now: its first added line, or for
+// a hunk of removals only, where its new side starts. Never below 1.
+export function editLine(hunk: Hunk): number {
+  let line = hunk.newStart
+  for (const row of hunk.text.split('\n').slice(1)) {
+    if (row.startsWith('+')) return Math.max(line, 1)
+    if (!row.startsWith('-') && !row.startsWith('\\')) line++
+  }
+  return Math.max(hunk.newStart, 1)
+}
+
+// Whether `/name` is the plugin `plugin`'s command, from what `$.command.list()` reports:
+// one of that name is listed, and every one of that name is that plugin's own.
+export type ListedCommand = { name: string; source: string; plugin?: string }
+export function isCommandOf(commands: readonly ListedCommand[], name: string, plugin: string): boolean {
+  const named = commands.filter(command => command.name === name)
+  return named.length > 0 && named.every(command => command.source === 'plugin' && command.plugin === plugin)
 }
 
 // A file's path, from the lines git writes above its first hunk. Not from the
@@ -253,6 +283,16 @@ export function fenceFor(text: string): string {
   return '`'.repeat(longest + 1)
 }
 
+// A file name as inline code in markdown: hidden characters drawn as `<U+XXXX>`, and a
+// run of backticks longer than any inside it, so no name can end the span early; spaced
+// from a name that starts or ends with a backtick or a space, which markdown would eat.
+export function codeSpan(path: string): string {
+  const name = shown(path)
+  const tick = '`'.repeat(Math.max(0, ...(name.match(/`+/g) ?? []).map(run => run.length)) + 1)
+  const pad = /^[` ]|[` ]$/.test(name) ? ' ' : ''
+  return `${tick}${pad}${name}${pad}${tick}`
+}
+
 // Purge deletes only a path shaped the way snapshot.sh names a shadow repository,
 // <cache>/<project>-<key>.git under some absolute directory - never `/`, a relative
 // path, or what an empty variable would leave. The caller also checks it is a bare repo.
@@ -282,7 +322,7 @@ export function stepSummary(step: Step | undefined, files: readonly FileDiff[]):
 // bytes, so a Cyrillic or emoji prompt is never cut through the middle of one (which is
 // how `cut -c` in bash, counting bytes, used to leave a stray `Ñ` behind).
 export function promptLabel(text: string, limit = 100): string {
-  const line = text.replace(/[\r\n\t]+/g, ' ').trim()
+  const line = text.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ').trim()
   return [...line].slice(0, limit).join('')
 }
 
@@ -309,15 +349,17 @@ export function languageOf(path: string): string | undefined {
 
 // When another session last changed this working tree, as HH:MM local time, read from
 // `git for-each-ref --format='%(committerdate:unix) %(refname)' refs/verodiff/session`:
-// the newest snapshot of any session but `sid` taken within `windowSec` of `nowSec`. A
-// snapshot is made only when the tree moved, so a recent one means recent edits - which
-// show up in this session's diffs too. '' when there is none.
-export function otherSessionAt(refs: string, sid: string, nowSec: number, windowSec = 15 * 60): string {
+// the newest snapshot of any session but `own` taken within `windowSec` of `nowSec`. `own`
+// is this session's id and the ids a /clear ended in this process: the conversation
+// cleared away is no other session. A snapshot is made only when the tree moved, so a
+// recent one means recent edits - which show up in this session's diffs too. '' when
+// there is none.
+export function otherSessionAt(refs: string, own: readonly string[], nowSec: number, windowSec = 15 * 60): string {
   let newest = 0
   for (const line of refs.split('\n')) {
     const [when = '', ref = ''] = line.split(' ')
     const at = Number(when)
-    if (ref === `refs/verodiff/session/${sid}` || !Number.isFinite(at)) continue
+    if (own.some(sid => ref === `refs/verodiff/session/${sid}`) || !Number.isFinite(at)) continue
     if (nowSec - at <= windowSec && at > newest) newest = at
   }
   if (newest === 0) return ''

@@ -44,18 +44,29 @@ echo "Uninstalling the plugin at $SCOPE scope (this removes its hooks module and
 echo "The VeroPlugins marketplace is kept (other Vero plugins use it)."
 
 # Only what snapshot.sh creates is deleted: a <project>-<hex>.git that git calls a bare
-# repository. VERODIFF_DIR may point anywhere - a shared ~/.cache, say - so the folder
-# itself goes only if nothing else is left in it.
+# repository and that holds the project-path file snapshot.sh writes into every store it
+# makes. VERODIFF_DIR may point anywhere - a shared ~/.cache, say - so a bare repository
+# named like a store without that file is left and named, and the folder itself goes only
+# if nothing else is left in it.
 SHAPE='-[0-9a-f]+[.]git$'
 if [ "$PURGE" = 1 ]; then
   stores=()
+  others=()
   for store in "$CACHE"/*-*.git; do
     [ -d "$store" ] || continue
     [[ "$(basename "$store")" =~ $SHAPE ]] || continue
     [ "$(git --git-dir="$store" rev-parse --is-bare-repository 2>/dev/null)" = "true" ] || continue
-    stores+=("$store")
+    if [ -f "$store/project-path" ] && [ ! -L "$store/project-path" ]; then
+      stores+=("$store")
+    else
+      others+=("$store")
+    fi
   done
   echo
+  if [ ${#others[@]} -gt 0 ]; then
+    echo "Left in place, not VeroDiff snapshots (no project-path file):"
+    for store in "${others[@]}"; do printf '  %s\n' "$(basename "$store")"; done
+  fi
   if [ ${#stores[@]} -eq 0 ]; then
     echo "No snapshots in $CACHE"
   else
@@ -65,6 +76,9 @@ if [ "$PURGE" = 1 ]; then
       printf 'Delete them? [y/N] '
       read -r answer
       case "$answer" in y|Y|yes|YES) ;; *) echo "Kept."; PURGE=0 ;; esac
+    elif [ "$YES" != 1 ]; then
+      echo "Kept: there is no terminal to ask on. To delete them, run again with --purge -y."
+      exit 1
     fi
     if [ "$PURGE" = 1 ]; then
       for store in "${stores[@]}"; do rm -rf "$store"; done

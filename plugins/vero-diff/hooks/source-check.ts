@@ -37,13 +37,37 @@ export type LegacyCopy = { marketplace: string; scope: Scope }
 // segment pair is matched - the config dir moves with CLAUDE_CONFIG_DIR - and both
 // separators count, so Windows roots work. `undefined` for a root with no such segment.
 export function marketplaceOf(root: string): string | undefined {
-  const segments = root.split(/[\\/]+/)
-  for (let i = 0; i + 2 < segments.length; i++) {
-    if (segments[i] === 'plugins' && segments[i + 1] === 'cache' && segments[i + 2] !== '') {
-      return segments[i + 2]
-    }
+  return cachePair(root)?.rest[0]
+}
+
+// The `plugins/cache` pair of a root, with what stands before it and the segments after.
+// A config dir may itself lie under folders named plugins/cache, so the pair followed by
+// exactly `<marketplace>/<plugin>/<version>` is the one; the first, where none is.
+function cachePair(root: string): { head: string; rest: string[] } | undefined {
+  const pair = /(^|[\\/])plugins[\\/]+cache(?=[\\/]|$)/g
+  let first: { head: string; rest: string[] } | undefined
+  let exact: { head: string; rest: string[] } | undefined
+  for (let m = pair.exec(root); m !== null; m = pair.exec(root)) {
+    const rest = root.slice(m.index + m[0].length).split(/[\\/]+/).filter(segment => segment !== '')
+    const found = { head: root.slice(0, m.index), rest }
+    first ??= found
+    if (rest.length === 3) exact = found
   }
-  return undefined
+  return exact ?? first
+}
+
+// Where an installed copy of `plugin` from `marketplace` lives, beside this copy's own:
+// `<config dir>/plugins/cache/<marketplace>/<plugin>`, written with the root's separator.
+// `undefined` for a root with no `plugins/cache` segment, or names that are no names. A
+// settings file can name a copy that was never installed - a project's can, in a cloned
+// repository - so a plugin counts an old copy only when this folder exists.
+export function cacheDirOf(root: string, marketplace: string, plugin: string): string | undefined {
+  if (!isMarketplaceName(marketplace) || !isMarketplaceName(plugin)) return undefined
+  const pair = cachePair(root)
+  if (pair === undefined) return undefined
+  const sep = root.includes('\\') && !root.includes('/') ? '\\' : '/'
+  const head = pair.head.replace(/[\\/]+$/, '')
+  return [head, 'plugins', 'cache', marketplace, plugin].join(sep)
 }
 
 // The source of this copy. Provenance - the engine's `<name>@<marketplace>` for the loaded
@@ -63,24 +87,44 @@ export function sourceOf(root: string, provenance?: string): Source {
   return { kind: 'foreign', marketplace }
 }
 
-// The four commands that move a foreign copy, in the order the person runs them. The new
-// copy runs once the third has removed this one and Claude Code has restarted; the fourth
-// removes the marketplace this copy came from, so nothing of it stays behind.
-export function moveSteps(plugin: string, from: string): string[] {
-  return [
-    `/plugin marketplace add ${HOME_REPO}`,
-    `/plugin install ${plugin}@${HOME_MARKETPLACE}`,
-    `/plugin uninstall ${plugin}@${from}`,
-    `/plugin marketplace remove ${from}`,
-  ]
+// A marketplace's name as Claude Code writes it: letters, digits, dot, underscore and
+// hyphen. A name read from a settings file is used in a command only when it is one.
+export function isMarketplaceName(name: string): boolean {
+  return name.length <= 64 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)
 }
 
-// The two commands that remove an old copy found enabled in the settings, and then its
-// marketplace. A copy enabled at project or local scope must be removed at that scope, in
-// that project; the marketplace is removed from every scope.
+// The catalog's name as a file system may spell it: another case, or with dots at its end,
+// names the same folder on Windows and macOS. Such a key in a settings file is this copy's
+// own marketplace, never an old copy and never one to remove.
+export function isHomeName(name: string): boolean {
+  return name.toLowerCase().replace(/[. ]+$/, '') === HOME_MARKETPLACE
+}
+
+// A marketplace that holds Vero plugins only - its name starts with `vero` - is the one
+// kind a move offers to remove whole. Any other may hold plugins the person uses.
+export function isVeroMarketplace(name: string): boolean {
+  return isMarketplaceName(name) && !isHomeName(name) && /^vero/i.test(name)
+}
+
+// The commands that move a foreign copy, in the order the person runs them. The new copy
+// runs once the third has removed this one and Claude Code has restarted; for a
+// marketplace of Vero plugins a fourth removes it, so nothing of it stays behind.
+export function moveSteps(plugin: string, from: string): string[] {
+  const steps = [`/plugin marketplace add ${HOME_REPO}`, `/plugin install ${plugin}@${HOME_MARKETPLACE}`]
+  if (isMarketplaceName(from)) steps.push(`/plugin uninstall ${plugin}@${from}`)
+  if (isVeroMarketplace(from)) steps.push(`/plugin marketplace remove ${from}`)
+  return steps
+}
+
+// The commands that remove an old copy found enabled in the settings and, when it is a
+// marketplace of Vero plugins, that marketplace. A copy enabled at project or local scope
+// must be removed at that scope, in that project; the marketplace is removed from every
+// scope.
 export function removeSteps(plugin: string, copy: LegacyCopy): string[] {
   const scope = copy.scope === 'user' ? '' : ` --scope ${copy.scope}`
-  return [`/plugin uninstall ${plugin}@${copy.marketplace}${scope}`, `/plugin marketplace remove ${copy.marketplace}`]
+  const steps = [`/plugin uninstall ${plugin}@${copy.marketplace}${scope}`]
+  if (isVeroMarketplace(copy.marketplace)) steps.push(`/plugin marketplace remove ${copy.marketplace}`)
+  return steps
 }
 
 // The band's buttons, in `moveSteps` / `removeSteps` order, and the note after them. Keys
@@ -149,7 +193,8 @@ export function legacyMarkdown(displayName: string, plugin: string, copy: Legacy
 // Other enabled copies of `plugin` in the settings Claude Code keeps: every
 // `enabledPlugins` key `<plugin>@<marketplace>` set to true, where the marketplace is not
 // vero-plugins. A scope with no settings, settings that are not an object, a `false`
-// entry, another plugin, and the vero-plugins key itself all count for nothing. One
+// entry, another plugin, a marketplace that is no marketplace's name (`isMarketplaceName`)
+// and the vero-plugins key itself all count for nothing. One
 // entry per marketplace and scope, in the order given.
 export function legacyCopies(plugin: string, sources: readonly ScopeSettings[]): LegacyCopy[] {
   const found: LegacyCopy[] = []
@@ -162,7 +207,7 @@ export function legacyCopies(plugin: string, sources: readonly ScopeSettings[]):
       const at = key.lastIndexOf('@')
       if (at <= 0 || key.slice(0, at) !== plugin) continue
       const marketplace = key.slice(at + 1)
-      if (marketplace === '' || marketplace === HOME_MARKETPLACE) continue
+      if (isHomeName(marketplace) || !isMarketplaceName(marketplace)) continue
       if (found.some(c => c.marketplace === marketplace && c.scope === scope)) continue
       found.push({ marketplace, scope })
     }

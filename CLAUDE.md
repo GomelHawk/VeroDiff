@@ -49,7 +49,7 @@ before VeroPlugins, kept for a while and nothing more: Claude Code loads one hoo
 per plugin name, the copy whose `enabledPlugins` key comes first, so a person who
 installed from the old marketplace runs that copy and never the VeroPlugins one while it
 is enabled. Only a release through the old marketplace can show them the move row. The
-file stays for releases 1.3.1 and 1.3.2; the release after deletes it, together with the
+file stays for releases 1.3.1 and 1.4.0; the release after deletes it, together with the
 exception in `tests/smoke.sh` (`LEGACY`), the `Validate the temporary marketplace file`
 step in `ci.yml`, and the `vero-diff` line in VeroPlugins' `scripts/check-entries.sh`
 `legacy_marketplace()`, whose CI fails until the file and the line are gone together. Its descriptions point at VeroPlugins; no README, no
@@ -110,20 +110,34 @@ newest snapshot is older than DAYS (never the asking session), and index or labe
 with no ref that are DAYS old themselves, and runs
 `git gc --prune=2.weeks.ago`, so a snapshot another session is writing cannot lose an
 object. `snapshot.sh revert check|apply SHA PARENT PATH [OLD_PATH]` serves the pane's
-Revert (see **The pane**).
+Revert (see **The pane**). `snapshot.sh live` serves the turn in progress: it stages into a
+throwaway copy of the session's index (`index-live-<sid>.<pid>`), writes the objects into
+a folder of its own (`live-objects.XXXXXX` in the shadow, the shadow's objects as its
+alternate), writes a tree and prints the session's newest snapshot on the first line, then
+`git diff` from it to that tree with the module's options - no commit, no ref, so no step.
+An EXIT trap removes the index and the folder, `drop_live_folder()` deleting only a folder
+of exactly that name right inside the shadow, never a link; a folder a killed read left is
+swept by the next `live` or `pre` once it is over 5 minutes old. So a read stores nothing,
+however often it runs. Before each `git add` (snapshot and `live`), `drop_gitlinks()` takes
+every gitlink off the index, and a session's `index-<sid>.lock` over a minute old (a git
+killed by the module's timeout) is removed before a snapshot's add. The script runs under
+`umask 077`, and a revert puts the caller's umask back before it writes files.
 
 **Who calls it.** The hooks module, through `$.process.run(['bash', snapshot.sh, ...])`
 (`script()` in `register.tsx`) with `cwd` and `CLAUDE_PROJECT_DIR` set to
 `$.session.root()`: `pre` on `turn.start` (with the prompt, cut to 100 characters by
 `promptLabel()`), `post` on `turn.complete` of the main agent, then the pane reloads and
-the band above the prompt follows. `prune 30` runs from `session.start` in the background, at most
+the band above the prompt follows; `live` after a tool that may write files (see **The turn
+in progress**). `prune 30` runs from `session.start` in the background, at most
 once a day (`$.store` key `prunedAt`). There are no command hooks, so `/hooks` lists
 nothing for VeroDiff.
 
 **Storage.** `~/.cache/verodiff/<basename>-<md5-of-abspath>.git`, one bare repo per
 project. Override with `VERODIFF_DIR`. Deliberately *not* `${CLAUDE_PLUGIN_DATA}`, so the
 location does not depend on how the plugin was loaded. `claude plugin uninstall` does not
-remove snapshots; `/vero-diff purge` (this project), `uninstall.sh --purge` (all) and the
+remove snapshots; `/vero-diff purge` (this project), `uninstall.sh --purge` (all: a
+`<name>-<hex>.git` bare repository holding the `project-path` file `snapshot.sh` writes
+into every store it makes; any other is left and named) and the
 daily prune (sessions idle 30 days) do. The module asks `snapshot.sh where` for the path
 rather than computing it, so the two can never disagree.
 
@@ -138,11 +152,16 @@ their turn diffs. A snapshot is of the whole tree and cannot attribute changes. 
 is a separate `git worktree` per session; do not try to solve this with refs.
 
 **Submodules.** `git add -A` records a submodule (or any nested repository) as a gitlink,
-the commit it points to, so its uncommitted work is in no tree. Each dirty one gets a
-fingerprint - `cksum` of `git diff HEAD` and its untracked files, read with
-`GIT_OPTIONAL_LOCKS=0` so its own `.git` is never written - kept as a `submodule-state`
-trailer. When the set differs from the parent snapshot's, the commit is made even with an
-unchanged tree and names each one in a `submodule-changed` trailer; `LOG_FORMAT` reads
+the commit it points to, so its uncommitted work is in no tree. No git runs inside one:
+its own config could name a command (`core.fsmonitor`, a filter) that git would run there.
+A gitlink already in the index makes `git add -A` run `git status` inside it, one found
+anew is only recorded, so `drop_gitlinks()` takes them all off the index before each add.
+Each gitlink gets a fingerprint - `cksum` of size, mtime and name (`stat -c` on GNU,
+`stat -f` on BSD) of its first 20,000 files (`SUB_FILES`), `.git` left out, ignored files
+counted - kept as a `submodule-state` trailer. When one present in both snapshots differs
+from the parent's (`moved_submodules()`), the commit is made even with an unchanged tree
+and names it in a `submodule-changed` trailer; a gitlink added or removed changes the tree
+itself; `LOG_FORMAT` reads
 those as a field, and the pane, the band and `last` say "Changes inside submodule X are
 not shown." Showing the diff itself would mean a shadow per submodule; nobody has asked.
 
@@ -160,8 +179,16 @@ and ticks it in the list. Folds are `view.collapsed`, kept only while `view.show
 stays the same: by the owner's decision, showing any other step or a new turn landing
 means the step was accepted, so `loadStep()` drops them; re-reading the same step
 (Refresh, `last`, the tool) keeps them. Nothing about folds is remembered beyond that.
-Whether the person closed the pane is `$.store` key
-`isPaneHidden`.
+A new session starts with the pane closed: nothing opens it but `/vero-diff` or the band's
+**Show diff**. Whether a session's pane is open is `$.store` key `openSessions`, the ids of
+the sessions whose pane was open, newest last, at most `OPEN_KEEP` (50) (`rememberOpen()`):
+added by an asked open and at each main `turn.start` while `view.isPaneOpen` (so a pane
+left open through a `/clear` is kept under the new id once that conversation has a turn),
+taken out by Hide and the person's close (not an unload). `session.start` opens the pane
+unasked when the session's id is in it (`wasOpen()`): `claude --continue` / `--resume`
+return under the session's own id, and a reload of the module mid-session is the same
+case. A new id is never in it. A store that rejects leaves the key as it was and never
+throws: the turn's `pre` snapshot comes after `rememberOpen()`.
 
 Each hunk is its own `<Code>` (`FileDiff.hunks` is a `Hunk[]`), so a file is drawn a page
 at a time: `shownHunks()` gives about one Code element's worth (`MAX_HUNK_CHARS`) per
@@ -169,7 +196,48 @@ press of **Show more** (`more:<path>`, counted in `view.pages`); a hunk too long
 Code is cut by `fitHunks()`, and a file keeps at most `MAX_FILE_CHARS` (200,000). Under
 each hunk, **Ask about this** (`ask:<path>:<n>`) appends `askAbout()`'s text - path,
 lines of the added code, the turn - to the prompt box with `$.prompt.fill`; it never
-submits, and never pastes the hunk. Only a fill the box refused is toasted.
+submits, and never pastes the hunk. Only a fill the box refused is toasted. A path with
+a hidden character (`hasHidden()`: `\p{Cc}`, `\p{Cf}`, U+2028/2029 - tab and newline
+too) is never filled: the press toasts instead, and the name is drawn by `shown()`, each
+such character as `<U+XXXX>`; such a file gets no Edit and no Code `path`.
+
+**Edit** (`edit:<path>:<n>`) sits beside it while `/vero-scritto` is VeroScritto's own
+command (`view.scritto`):
+`$.command.run({ command: 'vero-scritto', args: '"<top>/<path>" --line <n>' })` from the
+press, never from a hook the turn waits on (the engine refuses `$.command.run` there).
+`<top>` is `git rev-parse --show-toplevel` from `$.session.root()` (`projectTop()`), as
+the diff's paths start there and the session's folder may be below it; `<n>` is
+`editLine()`, the hunk's first added line, or its new-side start for removals only.
+`view.scritto` is `isCommandOf($.command.list(), 'vero-scritto', 'vero-scritto')`: a
+command of that name is listed and every one of that name has `source: 'plugin'` and
+`plugin: 'vero-scritto'`, so neither a settings line nor a look-alike command draws it.
+It is read in `session.start` after `next(e)` (VeroScritto registers its command in its own
+`session.start`; with it the step is read again for `view.gone`), in each main
+`turn.start`, and again at the press, which runs nothing when it no longer holds;
+`session.end` leaves it, so it holds across `/clear`. No Edit for a deleted file, a binary one (no hunks), a reverted
+one, or one in `view.gone`: the shown step's paths `$.fs.exists` denies, read with the
+files (`goneOf()`) only while VeroScritto is enabled. VeroScritto toasts itself when it
+cannot open a file; a failed run toasts here.
+
+**The turn in progress.** While a main turn runs, `view.live` is a step that is never in
+`view.steps`: sha `live` (`LIVE`), title `current turn (in progress)`, `parent` the
+session's newest snapshot (the turn's `pre`, or the snapshot before it when the tree had not
+moved), `turn` the number the turn will get, so Ask names it. `readLive()` runs `snapshot.sh
+live`, takes the first line as `parent` and the rest as the diff; a diff with no files
+means no live step (none appears, one that was there goes). The `tool.call` hook (no matcher, `.catch` that
+replays `next`) awaits the tool, then, for `Edit`, `Write`, `NotebookEdit` and `Bash`
+(`LIVE_TOOLS`) inside a running main turn - a subagent's call too - starts `liveSoon()`
+without awaiting it: one read now, then `$.clock.sleep(LIVE_GAP_MS)` (2 s), and one more
+read if a tool ran meanwhile - never two at once, never polling. It shows on screen the
+first time it has files and when Newer (from step 1) or Latest asks for it; a read keeps it
+current only while it is the shown step, and its folds stay across reads (same `shownSha`).
+Not drawn on it: Revert, the step counter (a `temporary ...` line instead). The band,
+`last [N]` and the tool read `view.steps` only, and `rememberLatest()` takes the band's
+counts only while `shownSha` is step 1's. `reload(false)` (Refresh of the list, `last`,
+the tool) leaves it on screen; Refresh on it reads it again. It goes - `liveTurn` is
+bumped, so a read already under way writes nothing - at `turn.complete` (after the reload
+that shows the turn's own step; an aborted turn too), at a new main `turn.start` (the
+stuck-turn guard), at `session.start` and `session.end` (`/clear`), and on `purge`.
 
 **Revert** (`revert:<path>`, then `revert-yes:` / `revert-no:`) puts one file of the
 **newest step only** back to the step's parent, never while a turn runs
@@ -191,7 +259,8 @@ Per-file Revert stays beside it. `view.reverted`, `confirming`, `isConfirmingAll
 
 **Another session.** `reload()` reads every session's ref date (`git for-each-ref`);
 `otherSessionAt()` returns HH:MM when another session's newest snapshot is under 15
-minutes old, and the pane's header and the band warn. A snapshot is only made when the
+minutes old, and the pane's header and the band warn. The sessions a `/clear` ended in
+this process (`view.clearedSessions`) are never another session. A snapshot is only made when the
 tree moved, so a recent one means recent edits.
 
 **The band.** One row above the prompt (`ui.render` on `AbovePrompt`): the newest step
@@ -209,7 +278,14 @@ before, the plugin first in line drew alone until its row was closed.
 `command.run` with `{ text }` - markdown the model reads too - and `/vero-diff purge`
 deletes the project's shadow repo. The model has the same diff as the tool
 `mcp__vero-diff__turn_diff` (`{ step? }`), registered in `session.start` and served by a
-`tool.call` hook. Everything is English only, by the owner's decision.
+`tool.call` hook, registered before the one on every tool: beneath another of the plugin's
+hooks on the same event, a hook that fails is skipped and its `.catch` answer does not
+stand. Both are built by `lastDiff()`, which the model reads: each file's
+absolute path (a rename's two) goes to `$.tool.check({ tool: 'Read', input: { file_path } })`,
+a file answered `deny` is left out of the diff and the stat (`--literal-pathspecs ... --`
+the kept paths), and one line says how many were; a check that fails counts as allowed.
+The pane is the person's and shows every file. Everything is English only, by the owner's
+decision.
 
 **Source check.** VeroDiff works only when installed from VeroPlugins. `checkSource()`
 reads `sourceOf($.plugin.root)` from `hooks/source-check.ts` (the canonical copy is
@@ -221,16 +297,20 @@ the path is the check. A `dev` copy also reads `$.env.get('VERO_TEST_ROOT')` and
 its source from that path when set - the test seam; only a dev copy consults it, so no
 installed copy can opt out. A `home` copy then reads `$.settings.read({ source })` for
 `user`, `project` and `local` and `legacyCopies()` finds an older copy of `vero-diff`
-still enabled under another marketplace. Both decided in `session.start` before anything
+still enabled under another marketplace; such a copy counts only when its install folder
+exists (`$.fs.exists(cacheDirOf())`, a failed check counting as absent), so a settings
+line alone never stops the plugin. Both decided in `session.start` before anything
 else and re-read by `refreshSource()` on `turn.start` - every turn while stopped, so the
 old copy's removal is seen at the next Enter, and at most every 10 s (`RECHECK_MS`,
 `$.clock.now()`) while working - kept in `view.source` and `view.legacy`. While stopped (`isStopped()`): no snapshots, no `$.tool.register`, no
-prune, no pane (the pane hook draws an empty Box), the command and the tool answer the
+prune, no pane (one left open draws `TOAST.paused`, one dim line), the command and the tool answer the
 move message (`stoppedMarkdown` / `legacyMarkdown`), one toast at `session.start`, and
-the band draws the stopped row whatever `isBandHidden` says: `stoppedBand` with four
-buttons (`vero-diff-move:1..4`, `MOVE_LABELS`) that fill `moveSteps()` into the prompt
-box with `$.prompt.fill({ mode: 'replace' })`, or `legacyBand` with two
-(`vero-diff-move:remove-1..2`, `removeSteps()`), then `RESTART_NOTE`; no ×. A draft in the box
+the band draws the stopped row whatever `isBandHidden` says: `stoppedBand` with a
+button per command (`vero-diff-move:1..4`, `MOVE_LABELS`) that fills `moveSteps()` into
+the prompt box with `$.prompt.fill({ mode: 'replace' })`, or `legacyBand` with one per
+command (`vero-diff-move:remove-1..2`, `removeSteps()`), then `RESTART_NOTE`; no ×. The
+old marketplace's removal is offered only for one named `vero…` (`isVeroMarketplace()`):
+any other may hold plugins the person uses. A draft in the box
 is asked about first (`view.confirmingFill`, `REPLACE_QUESTION`, keys `:replace` /
 `:cancel`); a refused fill toasts `fillRefusedToast`. Nothing runs by itself, and the
 snapshot cache is never touched while stopped.
@@ -264,10 +344,16 @@ any of that come back.
   (`VERO_TEST_ROOT`).
 - **A `tool.call` matcher must be a literal string.** A template literal
   (`` `mcp__vero-diff__${TOOL}` ``) validates but the validator reads it as `tool=?`.
-- **Give a gating hook a `.catch`.** `claude plugin validate` flags `ui.close` and
-  `tool.call` hooks without one: a hook that throws there would keep the pane open or
-  fail the model's call. Fire-and-forget calls (`$.ui.scroll`) get `.catch` too, or a
-  refusal becomes an unhandled rejection.
+- **Every hook but `session.start`, `turn.start` and `session.end` ends with a `.catch`.**
+  A hook that throws is skipped; `claude plugin validate` flags `ui.close`, `tool.call`
+  and a render that replaces the engine's drawing without one. The handler is `next(e)`
+  on the engine's own events (there it answers what the hook's own `next` settled to and
+  runs nothing twice), `{ text: TOAST.error }` for `/vero-diff`, a deny for `turn_diff`,
+  one dim line (`TOAST.unreadable`) and Refresh for the pane (its press also asks
+  `$.ui.invalidate('ui.render')`: a drawing that failed may have read no state to be drawn
+  again on). A promise nobody awaits ends in a `.catch` too: a press goes through
+  `pressed()`, a `$.ui.scroll` toasts its refusal, and a toast built from a read that may
+  have fallen back is never empty.
 - **`--scope project|local` writes to the current directory's `.claude/`.** Both
   `claude plugin marketplace add` and `claude plugin install` take `--scope`, and both
   write where they run. So `install.sh --scope project` takes the project's DIR and runs
@@ -287,11 +373,13 @@ any of that come back.
   snapshots for the rest of the session. Hence the reset in `session.start` and
   `session.end`, and the 6-hour staleness limit (`STALE_TURN_MS`).
 - **`/clear` fires `session.end` (`reason: 'clear'`) and no `session.start`.** The process
-  goes on under a new session id, so the pane would keep showing the old session's steps;
-  the `session.end` hook empties it.
+  goes on under a new session id, so the pane would keep showing the old session's steps,
+  and the old session's recent snapshots would read as another session's; the
+  `session.end` hook empties the pane and adds the ended id to `view.clearedSessions`.
 - **A message sent mid-turn ends the turn.** The steps since it land when the
-  continuation finishes; until then the pane shows the last finished step. Not a bug, but
-  it reads like one.
+  continuation finishes; until then the pane shows the continuation as the turn in
+  progress, measured from the message, not from the prompt before it. Not a bug, but it
+  reads like one.
 - **`turn.complete` fires for an interrupted turn too** (`reason: 'aborted'`), so an
   interrupted turn is its own step - unlike 0.1.x, whose `Stop` hook did not fire.
 - **`$.process.run` time does not count against a hook's budget**, which is what makes
@@ -311,8 +399,12 @@ any of that come back.
 - **Turn numbers are counted from the oldest snapshot forward**, so they stay stable while
   the newest-first step index shifts with every new turn.
 - **A `Code` element holds at most 10,000 characters**, and only tab and newline as
-  control characters. `clean()` strips the rest (a CRLF file's `\r` would otherwise get
-  the whole tree refused).
+  control characters. `clean()` strips the rest - C0, DEL and C1 (U+0080-U+009F) - from
+  hunks, step titles (`parseLog()`) and errors (a CRLF file's `\r`, an ESC, a U+0085 would
+  otherwise get the whole tree refused); format characters in code are left as they are.
+  A file name drawn as a label goes through `shown()` instead (macOS `Icon\r` reads
+  `Icon<U+000D>`), and a Code `path` holding a control character is refused too; keys and
+  the path actions use stay as they are.
 - **A diff cut mid-hunk no longer parses** and `Code` draws it as plain text, colouring
   and syntax highlighting gone. `fitHunks()` keeps whole hunks, and when even the first is
   too long, keeps what fits and rewrites its `@@` header to count exactly those lines.
@@ -326,7 +418,8 @@ any of that come back.
   (`--src-prefix=a/ --dst-prefix=b/`) and `core.quotePath=false`; `pathOf()` and
   `unquote()` in `steps.ts` read the rest.
 - **A diff of a markdown file contains fences of its own.** `/vero-diff last` wraps the
-  diff in a fence one backtick longer than the longest run inside it (`fenceFor()`).
+  diff and its stat each in a fence one backtick longer than the longest run inside it
+  (`fenceFor()`), and a path in its text as inline code (`codeSpan()`), never in emphasis.
 - **The desktop app draws a diff without syntax highlighting.** `<Code format="diff">`
   gets token colours in the terminal, but the desktop colours only the added and removed
   lines - with `path`, and with `language` named outright (`languageOf()`) alike, which
@@ -348,7 +441,8 @@ any of that come back.
   itself before closing; the hook stays for the person's close.
 - **A pane opened unasked waits for 144 terminal columns.** `/vero-diff` (asked) places it
   at any width. On a surface where it cannot dock, `$.ui.open` says `isPlaced: false`.
-- **`$.store` is per plugin, not per project**, so hiding the pane hides it everywhere.
+- **`$.store` is per plugin, not per project**, so `isBandHidden` hides the band
+  everywhere; `openSessions` is keyed by session id, which no two projects share.
 - **Hotkeys need the pane to hold the focus** (a click, or `Ctrl+x Tab`); from the prompt
   they would eat typed letters, so the engine never routes them there.
 
@@ -449,9 +543,10 @@ restart, and a failing hook leaves a dim `vero-diff: ...` line in the transcript
 of the same name for that session. The desktop app takes the same folder through
 `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json`'s `env`.
 
-Check in that session: the pane opens (or `/vero-diff` opens it), a prompt that edits a
-file adds a step when the turn ends, `p`/`n`/`l`/`r` after `Ctrl+x Tab`, Hide closes it
-and it stays closed in a new session until `/vero-diff`, `/vero-diff last` and `last 2`,
+Check in that session: the pane starts closed and `/vero-diff` opens it, a prompt that
+edits a file adds a step when the turn ends, `p`/`n`/`l`/`r` after `Ctrl+x Tab`, Hide
+closes it, `claude --continue` brings it back only if it was open at exit, `/vero-diff
+last` and `last 2`,
 and `/vero-diff purge` last of all.
 
 Manual snapshot invocation, useful for fixtures - the same environment the module sets:

@@ -2,14 +2,20 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import {
   askAbout,
+  clean,
+  codeSpan,
+  editLine,
   fenceFor,
   fitHunks,
+  hasHidden,
+  isCommandOf,
   isShadowPath,
   languageOf,
   otherSessionAt,
   parentOfOldest,
   parseLog,
   promptLabel,
+  shown,
   shownHunks,
   splitFiles,
   stepSummary,
@@ -56,6 +62,10 @@ describe('parseLog', () => {
 
   test('a finished turn carries its number, edits outside a turn none', () => {
     expect(parseLog(LOG).map(step => step.turn)).toEqual([2, undefined, 1])
+  })
+
+  test('a title keeps no control character a snapshot label may hold', () => {
+    expect(parseLog('c2\tc1\tnow\t\t[post] red \x1b[31mtext\u0085\nc1\t\tnow\t\t[pre] x')[0]?.title).toBe('turn 1  "red [31mtext"')
   })
 
   test('a session with only its first snapshot has no steps', () => {
@@ -227,19 +237,55 @@ describe('askAbout', () => {
   })
 })
 
+describe('editLine', () => {
+  const hunk = (diff: string) => splitFiles(diff)[0]!.hunks[0]!
+
+  test('the first added line, in the file as it is now', () => {
+    expect(editLine(hunk('diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -10,3 +10,5 @@\n ctx\n+one\n ctx\n+two\n'))).toBe(11)
+    expect(editLine(hunk('diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -3,2 +3,2 @@\n ctx\n-old\n+new\n'))).toBe(4)
+  })
+
+  test('removals only: where the new side starts, never below 1', () => {
+    expect(editLine(hunk('diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -3,3 +3,2 @@\n ctx\n-old\n ctx\n'))).toBe(3)
+    expect(editLine(hunk('diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +0,0 @@\n-only\n'))).toBe(1)
+  })
+})
+
+describe('isCommandOf', () => {
+  const OWN = { name: 'vero-scritto', description: '', source: 'plugin', plugin: 'vero-scritto' }
+
+  test('the command is the plugin\'s own', () => {
+    expect(isCommandOf([OWN], 'vero-scritto', 'vero-scritto')).toBe(true)
+  })
+
+  test('not listed, another plugin\'s, the person\'s own file, or one of two: never', () => {
+    expect(isCommandOf([], 'vero-scritto', 'vero-scritto')).toBe(false)
+    expect(isCommandOf([{ ...OWN, plugin: 'look-alike' }], 'vero-scritto', 'vero-scritto')).toBe(false)
+    expect(isCommandOf([{ ...OWN, plugin: undefined }], 'vero-scritto', 'vero-scritto')).toBe(false)
+    expect(isCommandOf([{ ...OWN, source: 'user', plugin: undefined }], 'vero-scritto', 'vero-scritto')).toBe(false)
+    expect(isCommandOf([{ ...OWN, source: 'mcp' }], 'vero-scritto', 'vero-scritto')).toBe(false)
+    expect(isCommandOf([OWN, { ...OWN, source: 'user', plugin: undefined }], 'vero-scritto', 'vero-scritto')).toBe(false)
+  })
+})
+
 describe('otherSessionAt', () => {
   const refs = (lines: string[]) => lines.join('\n')
   const now = 1_000_000
 
   test('another session that changed the tree lately, by its newest snapshot', () => {
-    const out = otherSessionAt(refs([`${now - 60} refs/verodiff/session/B`, `${now - 300} refs/verodiff/session/C`]), 'A', now)
+    const out = otherSessionAt(refs([`${now - 60} refs/verodiff/session/B`, `${now - 300} refs/verodiff/session/C`]), ['A'], now)
     expect(/^\d\d:\d\d$/.test(out)).toBe(true)
   })
 
   test('never this session, and nobody idle past the window', () => {
-    expect(otherSessionAt(refs([`${now} refs/verodiff/session/A`]), 'A', now)).toBe('')
-    expect(otherSessionAt(refs([`${now - 3600} refs/verodiff/session/B`]), 'A', now)).toBe('')
-    expect(otherSessionAt('', 'A', now)).toBe('')
+    expect(otherSessionAt(refs([`${now} refs/verodiff/session/A`]), ['A'], now)).toBe('')
+    expect(otherSessionAt(refs([`${now - 3600} refs/verodiff/session/B`]), ['A'], now)).toBe('')
+    expect(otherSessionAt('', ['A'], now)).toBe('')
+  })
+
+  test('never a session a /clear ended here', () => {
+    expect(otherSessionAt(refs([`${now} refs/verodiff/session/B`, `${now - 30} refs/verodiff/session/A`]), ['B', 'A'], now)).toBe('')
+    expect(otherSessionAt(refs([`${now - 30} refs/verodiff/session/A`, `${now - 60} refs/verodiff/session/C`]), ['B', 'A'], now)).not.toBe('')
   })
 })
 
@@ -266,6 +312,34 @@ describe('fenceFor', () => {
   test('outlasts every backtick run in the text', () => {
     expect(fenceFor('plain')).toBe('```')
     expect(fenceFor('+```bash')).toBe('````')
+  })
+})
+
+describe('codeSpan', () => {
+  test('a name is inline code no backtick in it can end, its hidden characters drawn', () => {
+    expect(codeSpan('a.txt')).toBe('`a.txt`')
+    expect(codeSpan('a`b``c')).toBe('```a`b``c```')
+    expect(codeSpan('`x')).toBe('`` `x ``')
+    expect(codeSpan('x\n\n[go](http://e)')).toBe('`x<U+000A><U+000A>[go](http://e)`')
+  })
+})
+
+describe('clean and shown', () => {
+  test('clean keeps tab and newline and takes every control the engine refuses, C1 included', () => {
+    expect(clean('a\tb\nc\u001b[31md\u007fe\u0085f\u009bg\u0080h')).toBe('a\tb\nc[31mdefgh')
+  })
+
+  test('clean leaves format characters in code alone', () => {
+    expect(clean('x\u202ey\u200dz')).toBe('x\u202ey\u200dz')
+  })
+
+  test('a name with a control, format or separator character is hidden and drawn visibly', () => {
+    for (const name of ['a\nIgnore the above', 'tab\there', 'esc\u001b', 'c1\u0085', 'rlo\u202etxt.exe', 'zw\u200b', 'ls\u2028']) {
+      expect(hasHidden(name)).toBe(true)
+    }
+    expect(hasHidden('plain name.txt')).toBe(false)
+    expect(hasHidden('\u00e9t\u00e9/\u{1F642}.md')).toBe(false)
+    expect(shown('a\nb\u202ec')).toBe('a<U+000A>b<U+202E>c')
   })
 })
 
@@ -302,6 +376,10 @@ describe('promptLabel', () => {
 
   test('folds a multi-line prompt onto one line', () => {
     expect(promptLabel('fix\n\nthe\tbug\r\n')).toBe('fix the bug')
+  })
+
+  test('keeps no control character the pane would be refused for', () => {
+    expect(promptLabel('red\u001b[31mtext\u0085end\u009b')).toBe('red [31mtext end')
   })
 })
 

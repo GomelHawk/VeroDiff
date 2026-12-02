@@ -11,6 +11,10 @@ import {
   RESTART_NOTE,
   fillRefusedToast,
   legacyBand,
+  cacheDirOf,
+  isHomeName,
+  isMarketplaceName,
+  isVeroMarketplace,
   legacyCopies,
   legacyMarkdown,
   legacyToast,
@@ -98,26 +102,88 @@ describe('sourceOf', () => {
   })
 })
 
+describe('a config dir under folders named plugins/cache', () => {
+  test('the pair followed by marketplace, plugin and version is the one', () => {
+    expect(marketplaceOf('/home/plugins/cache/.claude/plugins/cache/vero-plugins/vero-diff/1.0.0')).toBe('vero-plugins')
+    expect(sourceOf('/srv/plugins/cache/cfg/plugins/cache/vero-plugins/vero-diff/1.0.0')).toEqual({ kind: 'home' })
+    expect(sourceOf('/srv/plugins/cache/cfg/plugins/cache/a-fork/vero-diff/1.0.0')).toEqual({ kind: 'foreign', marketplace: 'a-fork' })
+    expect(cacheDirOf('/srv/plugins/cache/cfg/plugins/cache/vero-plugins/vero-diff/1.0.0', 'vero-old', 'vero-diff')).toBe(
+      '/srv/plugins/cache/cfg/plugins/cache/vero-old/vero-diff',
+    )
+  })
+})
+
+describe('the catalog under another spelling', () => {
+  test('another case, or dots at its end, is the catalog itself', () => {
+    for (const name of ['vero-plugins', 'VERO-PLUGINS', 'Vero-Plugins', 'vero-plugins.', 'vero-plugins..']) expect(isHomeName(name)).toBe(true)
+    for (const name of ['vero-plugin', 'vero-plugins2', 'my-vero-plugins', '']) expect(isHomeName(name)).toBe(false)
+  })
+  test('it is no old copy and is never offered for removal', () => {
+    const settings = { enabledPlugins: { 'vero-diff@VERO-PLUGINS': true, 'vero-diff@vero-plugins.': true, 'vero-diff@Vero-Plugins': true } }
+    expect(legacyCopies('vero-diff', [{ scope: 'project', settings }])).toEqual([])
+    expect(isVeroMarketplace('VERO-PLUGINS')).toBe(false)
+    expect(isVeroMarketplace('vero-plugins.')).toBe(false)
+    expect(moveSteps('vero-diff', 'VERO-PLUGINS').some(step => step.includes('marketplace remove'))).toBe(false)
+  })
+})
+
+describe('cacheDirOf', () => {
+  test('the folder of another copy, beside this one', () => {
+    expect(cacheDirOf('/home/me/.claude/plugins/cache/vero-plugins/vero-diff/1.3.0', 'vero-old', 'vero-diff')).toBe(
+      '/home/me/.claude/plugins/cache/vero-old/vero-diff',
+    )
+    expect(cacheDirOf('/data/cfg/plugins/cache/vero-plugins/vero-runto/1.0.0/', 'a-fork', 'vero-runto')).toBe('/data/cfg/plugins/cache/a-fork/vero-runto')
+  })
+  test('a Windows root keeps its separator', () => {
+    expect(cacheDirOf('C:\\Users\\me\\.claude\\plugins\\cache\\vero-plugins\\vero-diff\\1.3.0', 'vero-old', 'vero-diff')).toBe(
+      'C:\\Users\\me\\.claude\\plugins\\cache\\vero-old\\vero-diff',
+    )
+  })
+  test('no folder for a development copy, or for a name that is none', () => {
+    expect(cacheDirOf('/home/me/dev/VeroDiff/plugins/vero-diff', 'vero-old', 'vero-diff')).toBeUndefined()
+    expect(cacheDirOf('/h/.claude/plugins/cache/vero-plugins/vero-diff/1.3.0', '../..', 'vero-diff')).toBeUndefined()
+    expect(cacheDirOf('/h/.claude/plugins/cache/vero-plugins/vero-diff/1.3.0', 'vero-old', 'a/b')).toBeUndefined()
+  })
+})
+
 describe('the move', () => {
-  test('is four commands, in order', () => {
-    expect(moveSteps('vero-diff', 'old-marketplace')).toEqual([
+  test('from a marketplace of Vero plugins it is four commands, in order', () => {
+    expect(moveSteps('vero-diff', 'vero-old')).toEqual([
       '/plugin marketplace add GomelHawk/VeroPlugins',
       '/plugin install vero-diff@vero-plugins',
-      '/plugin uninstall vero-diff@old-marketplace',
-      '/plugin marketplace remove old-marketplace',
+      '/plugin uninstall vero-diff@vero-old',
+      '/plugin marketplace remove vero-old',
     ])
-    expect(moveSteps('vero-runto', 'a-fork').slice(2)).toEqual(['/plugin uninstall vero-runto@a-fork', '/plugin marketplace remove a-fork'])
   })
-  test('an old copy is removed at the scope it was enabled in, then its marketplace everywhere', () => {
-    expect(removeSteps('vero-diff', { marketplace: 'old-marketplace', scope: 'user' })).toEqual([
-      '/plugin uninstall vero-diff@old-marketplace',
-      '/plugin marketplace remove old-marketplace',
+  test('any other marketplace is left in place: it may hold plugins the person uses', () => {
+    expect(moveSteps('vero-runto', 'a-fork')).toEqual([
+      '/plugin marketplace add GomelHawk/VeroPlugins',
+      '/plugin install vero-runto@vero-plugins',
+      '/plugin uninstall vero-runto@a-fork',
     ])
-    expect(removeSteps('vero-diff', { marketplace: 'old-marketplace', scope: 'project' })).toEqual([
-      '/plugin uninstall vero-diff@old-marketplace --scope project',
-      '/plugin marketplace remove old-marketplace',
+    expect(moveSteps('vero-diff', 'claude-plugins-official').some(step => step.includes('marketplace remove'))).toBe(false)
+  })
+  test('a root that names no marketplace gives the two commands that install', () => {
+    expect(moveSteps('vero-diff', 'a b; c')).toEqual(['/plugin marketplace add GomelHawk/VeroPlugins', '/plugin install vero-diff@vero-plugins'])
+  })
+  test('an old copy is removed at the scope it was enabled in, then its Vero marketplace everywhere', () => {
+    expect(removeSteps('vero-diff', { marketplace: 'vero-old', scope: 'user' })).toEqual([
+      '/plugin uninstall vero-diff@vero-old',
+      '/plugin marketplace remove vero-old',
     ])
-    expect(removeSteps('vero-dotto', { marketplace: 'mirror', scope: 'local' })[0]).toBe('/plugin uninstall vero-dotto@mirror --scope local')
+    expect(removeSteps('vero-diff', { marketplace: 'vero-old', scope: 'project' })).toEqual([
+      '/plugin uninstall vero-diff@vero-old --scope project',
+      '/plugin marketplace remove vero-old',
+    ])
+    expect(removeSteps('vero-dotto', { marketplace: 'mirror', scope: 'local' })).toEqual(['/plugin uninstall vero-dotto@mirror --scope local'])
+  })
+  test('a marketplace name is letters, digits, dot, underscore and hyphen', () => {
+    for (const name of ['vero-old', 'a.b_c-1', 'X']) expect(isMarketplaceName(name)).toBe(true)
+    for (const name of ['', ' x', 'x ', 'a b', 'a\nb', '-x', 'a;b', 'a/b', 'x'.repeat(65)]) expect(isMarketplaceName(name)).toBe(false)
+  })
+  test('a marketplace of Vero plugins is named vero..., and is never the catalog itself', () => {
+    for (const name of ['vero-old', 'VeroThing', 'verodiff']) expect(isVeroMarketplace(name)).toBe(true)
+    for (const name of ['vero-plugins', 'a-fork', 'claude-plugins-official', 'my-vero', 'vero old']) expect(isVeroMarketplace(name)).toBe(false)
   })
 })
 
@@ -150,15 +216,15 @@ describe('the texts', () => {
     )
   })
   test('the stopped message, with data to keep', () => {
-    expect(stoppedMarkdown('VeroDiff', 'vero-diff', 'old-marketplace', "VeroDiff's snapshot history lives in ~/.cache/verodiff")).toBe(
+    expect(stoppedMarkdown('VeroDiff', 'vero-diff', 'vero-old', "VeroDiff's snapshot history lives in ~/.cache/verodiff")).toBe(
       [
-        '**VeroDiff is paused.** It was installed from `old-marketplace`; Vero plugins are',
+        '**VeroDiff is paused.** It was installed from `vero-old`; Vero plugins are',
         'installed only from VeroPlugins. Run these in Claude Code, then restart it:',
         '',
         '    /plugin marketplace add GomelHawk/VeroPlugins',
         '    /plugin install vero-diff@vero-plugins',
-        '    /plugin uninstall vero-diff@old-marketplace',
-        '    /plugin marketplace remove old-marketplace',
+        '    /plugin uninstall vero-diff@vero-old',
+        '    /plugin marketplace remove vero-old',
         '',
         "Your data is kept (VeroDiff's snapshot history lives in ~/.cache/verodiff).",
       ].join('\n'),
@@ -173,18 +239,17 @@ describe('the texts', () => {
         '    /plugin marketplace add GomelHawk/VeroPlugins',
         '    /plugin install vero-runto@vero-plugins',
         '    /plugin uninstall vero-runto@a-fork',
-        '    /plugin marketplace remove a-fork',
       ].join('\n'),
     )
   })
   test('the legacy message', () => {
-    expect(legacyMarkdown('VeroDiff', 'vero-diff', { marketplace: 'old-marketplace', scope: 'project' })).toBe(
+    expect(legacyMarkdown('VeroDiff', 'vero-diff', { marketplace: 'vero-old', scope: 'project' })).toBe(
       [
-        '**VeroDiff is paused.** An old copy from `old-marketplace` is still installed, and two',
+        '**VeroDiff is paused.** An old copy from `vero-old` is still installed, and two',
         'copies must never act together. Run these in Claude Code, then restart it:',
         '',
-        '    /plugin uninstall vero-diff@old-marketplace --scope project',
-        '    /plugin marketplace remove old-marketplace',
+        '    /plugin uninstall vero-diff@vero-old --scope project',
+        '    /plugin marketplace remove vero-old',
       ].join('\n'),
     )
   })
@@ -241,6 +306,9 @@ describe('legacyCopies', () => {
   })
   test('ignores malformed keys', () => {
     expect(legacyCopies('vero-diff', [user(settings({ 'vero-diff': true, '@x': true, 'vero-diff@': true }))])).toEqual([])
+    expect(
+      legacyCopies('vero-diff', [project(settings({ 'vero-diff@vero-plugins ': true, 'vero-diff@a b': true, 'vero-diff@x\ny': true, 'vero-diff@a;b': true }))]),
+    ).toEqual([])
   })
   test('the real shape of a settings file', () => {
     const real = {

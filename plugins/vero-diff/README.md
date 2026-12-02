@@ -24,7 +24,10 @@ click. It keeps its records outside your project, so nothing in your folder chan
 - **Undo**: put one file, or every file of a request, back as it was before, after a quick
   Yes or No.
 - **Ask about this** under any change adds its location to your prompt, so you can ask
-  Claude why it did that.
+  Claude why it did that. With [VeroScritto](https://github.com/GomelHawk/VeroScritto)
+  installed, `[ Edit ]` beside it opens the file at that change.
+- **Watch a request as it happens**: while Claude works, the panel shows what it has
+  changed so far.
 - **A one-line summary above the prompt** - `VeroDiff turn 3 · 2 files · +5 −1` - even
   when the panel is closed.
 - **Claude can look too.** Ask "what did you change two requests ago?" and Claude reads the
@@ -63,7 +66,7 @@ To check it took, type `/vero-diff`: the command is in the list, and running it 
 VeroDiff panel.
 
 **Only from VeroPlugins.** VeroDiff works only when installed from VeroPlugins. A copy
-installed from anywhere else pauses and shows, above the prompt, four buttons that move
+installed from anywhere else pauses and shows, above the prompt, the buttons that move
 it here: press them one after another, pressing Enter after each, then restart Claude
 Code. Your history of changes is still there afterwards.
 
@@ -96,12 +99,13 @@ claude plugin install vero-diff@vero-plugins --scope project
 
 1. Open Claude Code in any folder that is a git repository.
 2. Ask it to change a file.
-3. When Claude finishes, the VeroDiff panel shows what changed. If the panel is not open,
-   type **`/vero-diff`**.
+3. When Claude finishes, press **Show diff** in the line above the prompt, or type
+   **`/vero-diff`**: the VeroDiff panel shows what changed.
 4. Type **`/vero-diff last`** to print the same comparison into the chat instead.
 
 VeroDiff only records requests made after it is installed, so the first one it shows is
-the next thing you ask for. It reads your files and writes nothing into your project.
+the next thing you ask for. It only reads your files: nothing in your project changes
+unless you press **Revert**.
 
 ### The commands
 
@@ -137,9 +141,18 @@ request arriving, clears them.
 
 The keys work once the panel has the focus: click it, or press `Ctrl+x` then `Tab`. Scroll
 a long comparison with the mouse wheel. When a request finishes, the panel moves to it by
-itself. A closed panel stays closed, in later sessions too, until you press **Show diff**
-above the prompt or type `/vero-diff` again. In the terminal the panel opens by itself
-only in a window at least 144 columns wide; `/vero-diff` opens it at any width.
+itself. A new session starts with the panel closed: **Show diff** above the prompt or
+`/vero-diff` opens it. A session you continue (`claude --continue`, `--resume`) opens it
+again if it was open when that session ended, and keeps it closed if you had closed it.
+In the terminal the panel opens by itself only in a window at least 144 columns wide;
+`/vero-diff` opens it at any width.
+
+While Claude is still working, the panel shows what the request has changed so far as
+**current turn (in progress)**, marked *temporary*, and keeps it up to date as Claude
+edits. It is not a request of its own: it cannot be reverted, `/vero-diff last` and the
+line above the prompt do not count it, and when Claude finishes, the finished request takes
+its place. **Older** goes from it to the newest finished request, **Newer** and **Latest**
+come back to it. A request that has changed nothing yet adds nothing to the panel.
 
 ### Undoing a request
 
@@ -163,6 +176,13 @@ half undone. Revert that file on its own, or put it back first, and try again.
 **Ask about this** under each change adds where it is to your prompt -
 `About src/fetch.ts lines 10–29 (changed in turn 7): ` - for you to finish with a
 question. Nothing is sent until you press Enter.
+
+With [VeroScritto](https://github.com/GomelHawk/VeroScritto) installed, `[ Edit ]` beside
+it opens the file in VeroScritto's editor, at the first changed line of that change. It is
+not offered for a file that was deleted or reverted, or that is missing from disk.
+
+A file whose name holds hidden characters - a line break, a text-direction mark - is
+shown with each one as `<U+...>`, and is never put into your prompt or opened in the editor.
 
 A long file shows its first changes, about one screenful; **Show more** under them draws
 the next ones.
@@ -194,7 +214,9 @@ any prompt. A turn that changed nothing is not listed.
 Claude can read these comparisons too: `/vero-diff last` puts one into the conversation,
 and VeroDiff gives Claude a tool, `turn_diff`, so it can look up what an earlier turn
 changed by itself - ask "what did you change two turns ago?". Very long comparisons are
-cut there, to save room in the conversation; the panel has more of each file.
+cut there, to save room in the conversation; the panel has more of each file. A file your
+permission rules keep Claude from reading is left out of both, with a line saying how
+many were; the panel still shows it to you.
 
 ## Updating
 
@@ -238,9 +260,13 @@ To remove it:
 ```
 
 or `/plugin uninstall vero-diff@vero-plugins` inside Claude Code. `--purge` lists the
-history folders it found and asks before deleting them (`-y` skips the question). It
-deletes only what VeroDiff made, never anything else in that folder. The VeroPlugins
-marketplace stays, because other Vero plugins use it.
+history folders it found and asks before deleting them (`-y` skips the question); with no
+terminal to ask on, it deletes nothing unless `-y` is given. It deletes only what
+VeroDiff made, never anything else in that folder. The VeroPlugins
+marketplace stays, because other Vero plugins use it. A few small settings - whether the
+row above the prompt is shown, which sessions had the panel open - stay in a file whose
+name starts with `vero-diff` under `plugins/store` in Claude Code's configuration folder;
+delete that file to forget them.
 
 ## Good to know
 
@@ -266,10 +292,13 @@ separation, give each window its own `git worktree`.
 
 **Submodules.** A repository nested inside your project is recorded the way git records
 it: as the commit it points to. Its uncommitted edits cannot be shown, so a request that
-changed them says `Changes inside submodule libs/ui are not shown.` instead. Look inside
-with `git -C libs/ui diff`.
+changed files inside it - ignored ones too - says `Changes inside submodule libs/ui are
+not shown.` instead. VeroDiff notices such a change by the files' sizes and times, and
+runs nothing inside that repository. Look inside with `git -C libs/ui diff`.
 
-**Privacy.** Everything stays on your computer. VeroDiff sends nothing anywhere.
+**Privacy.** VeroDiff sends nothing anywhere itself. Nothing leaves your computer except
+what Claude reads when you or it ask for a diff (`/vero-diff last`, the `turn_diff` tool):
+that goes into the conversation like any file Claude reads.
 
 ## Troubleshooting
 
@@ -278,7 +307,7 @@ with `git -C libs/ui diff`.
 | `No changes in this session yet.` | No request of this session has changed a file. Ask for an edit; it appears when Claude finishes. |
 | `/vero-diff` is not in the command list | Claude Code was not restarted after installing, or the plugin is disabled. Check `/plugin`. A dim `vero-diff: ...` line in the chat names a part that failed to load. |
 | `Not a git repository.` | VeroDiff compares files in a git repository; outside one there is nothing to record, and the panel does not open by itself. |
-| The panel does not open by itself | You closed it once, and that is remembered: press **Show diff** above the prompt, or type `/vero-diff`. In the terminal it also waits for a window at least 144 columns wide. |
+| The panel does not open by itself | A new session starts with it closed, and a continued one keeps it closed if you had closed it: press **Show diff** above the prompt, or type `/vero-diff`. In the terminal a continued session's panel also waits for a window at least 144 columns wide. |
 | `VeroDiff is paused` above the prompt | This copy was not installed from VeroPlugins, or an older copy is still installed. Press the buttons in that line one after another, then restart Claude Code. |
 | `VeroDiff: can't scroll here (...)` | Clicking a file name could not scroll the panel to that file. The text after the colon is the reason Claude Code gave; please report it with the name in the brackets. |
 | `n` / `p` do nothing | The keys belong to the panel once it has the focus: click it, or `Ctrl+x` then `Tab`. The buttons always work. |

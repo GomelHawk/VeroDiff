@@ -13,6 +13,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SNAP="$ROOT/plugins/vero-diff/scripts/snapshot.sh"
 
 WORK="$(mktemp -d 2>/dev/null || mktemp -d -t verodiff)"
+[ -n "$WORK" ] && [ -d "$WORK" ] || exit 1
 trap 'rm -rf "$WORK"' EXIT
 export VERODIFF_DIR="$WORK/cache"
 
@@ -85,7 +86,7 @@ done
 # VeroPlugins is the only marketplace: this repository publishes no catalog of its own,
 # every copy carries the shared source check, and nothing names another marketplace.
 # Temporary exception (CLAUDE.md, "The temporary marketplace file"): the old marketplace
-# file stays for releases 1.3.1 and 1.3.2, naming this plugin alone, so earlier installs
+# file stays for releases 1.3.1 and 1.4.0, naming this plugin alone, so earlier installs
 # receive the move. Delete the file and this exception together in the release after.
 LEGACY="$ROOT/.claude-plugin/marketplace.json"
 LEGACY_NAME="verodiff-market""place"
@@ -93,7 +94,7 @@ if [ ! -e "$LEGACY" ]; then
   ok "no marketplace.json at the root"
 elif grep -q "\"name\": \"$LEGACY_NAME\"" "$LEGACY" && [ "$(grep -c '"source":' "$LEGACY")" = 1 ] \
   && grep -q '"source": "./plugins/vero-diff"' "$LEGACY" && grep -q '"name": "vero-diff"' "$LEGACY"; then
-  ok "the temporary marketplace.json lists vero-diff alone (delete it after 1.3.2)"
+  ok "the temporary marketplace.json lists vero-diff alone (delete it after 1.4.0)"
 else
   no "no marketplace.json at the root" "VeroPlugins is the only marketplace; the temporary file may list vero-diff alone"
 fi
@@ -121,6 +122,7 @@ echo "== snapshots =="
 
 REPO="$WORK/project"
 mkdir -p "$REPO"; cd "$REPO" || exit 1
+umask 022                               # what most people run with: files readable by all
 git init -q -b main
 git config user.email smoke@test; git config user.name smoke
 git config core.autocrlf input          # the fixture's endings are not what we are testing
@@ -187,6 +189,8 @@ hasnt ".gitignore is honoured"      "$diff1" "skipme.log"
 has   "turn 1 diff shows the edit"  "$diff1" "+gamma"
 has   "turn 1 diff shows a new file" "$diff1" "added.txt"
 has   "turn 2 diff shows a deletion" "$diff0" "deleted file"
+is    "nothing in the snapshot store is readable by others" \
+  "$(find "$VERODIFF_DIR" \( -perm -004 -o -perm -040 \) -print | head -3)" ""
 
 echo
 echo "== the history the pane reads =="
@@ -205,6 +209,39 @@ ru="$(printf 'хорошо, давай сделаем изменения %.0s' 1
 printf 'delta\n' >> "$REPO/a.txt"
 snap pre "$ru"; printf 'epsilon\n' >> "$REPO/a.txt"; snap post
 is  "a multi-byte prompt is kept intact"     "$(shadow log -1 --format=%s "$REF")" "[post] $ru"
+
+# The turn in progress: the newest snapshot and a tree of the tree now, and nothing kept.
+snap pre "a turn in progress"
+newest="$(shadow rev-parse "$REF")"
+refs_before="$(shadow for-each-ref)"
+is  "live with nothing changed prints the newest snapshot alone" "$(snap live)" "$newest"
+printf 'zeta\n' >> "$REPO/a.txt"
+live="$(snap live)"
+is  "live is measured from the newest snapshot"   "$(printf '%s\n' "$live" | head -1)" "$newest"
+has "live prints the edit made so far"            "$live" "+zeta"
+is  "live takes no snapshot and moves no ref"     "$(shadow for-each-ref)" "$refs_before"
+is  "live leaves no index behind"                 "$(find "$SHADOW" -maxdepth 1 -name 'index-live-*' | wc -l | tr -d ' ')" "0"
+# A big file rewritten on every read stores nothing: the objects of a read go with it.
+find "$SHADOW/objects" -type f | LC_ALL=C sort > "$WORK/shadow.before"
+for _ in 1 2 3 4 5; do
+  dd if=/dev/urandom of="$REPO/big.bin" bs=1024 count=2048 2>/dev/null
+  snap live >/dev/null
+done
+find "$SHADOW/objects" -type f | LC_ALL=C sort > "$WORK/shadow.after"
+is  "live reads of a big file add nothing to the shadow" "$(LC_ALL=C comm -13 "$WORK/shadow.before" "$WORK/shadow.after")" ""
+is  "  ...and leave no folder behind"             "$(find "$SHADOW" -maxdepth 1 -name 'live-objects.*' | wc -l | tr -d ' ')" "0"
+# A read killed outright runs no trap: its folder goes at a later read once it is
+# minutes old. Only a folder of exactly that shape, and never a young one.
+mkdir -p "$SHADOW/live-objects.Ab12Cd/pack" "$SHADOW/live-objects.young1" "$SHADOW/live-objects.toolong1" "$SHADOW/live-objects.Ef34Gh"
+touch -t 202001010000 "$SHADOW/live-objects.Ab12Cd" "$SHADOW/live-objects.toolong1"
+ln -s "$SHADOW/live-objects.Ef34Gh" "$SHADOW/live-objects.link01"
+snap live >/dev/null
+[ ! -e "$SHADOW/live-objects.Ab12Cd" ] && ok "a folder a killed read left behind is swept" || no "a folder a killed read left behind is swept"
+[ -d "$SHADOW/live-objects.young1" ] && [ -d "$SHADOW/live-objects.toolong1" ] && [ -L "$SHADOW/live-objects.link01" ] \
+  && [ -d "$SHADOW/live-objects.Ef34Gh" ] && ok "  ...and nothing else is" || no "  ...and nothing else is"
+rm -rf "$SHADOW/live-objects.young1" "$SHADOW/live-objects.toolong1" "$SHADOW/live-objects.link01" "$SHADOW/live-objects.Ef34Gh"
+rm -f "$REPO/big.bin"
+snap post
 
 echo
 echo "== stale sessions are pruned =="
@@ -239,6 +276,18 @@ VERODIFF_SESSION_ID=asker "$SNAP" prune 30 </dev/null
 [ -e "$SHADOW/index-asker" ] && ok "the asking session's own is kept" || no "the asking session's own is kept"
 [ -e "$SHADOW/index-smoke" ] && ok "an old index whose session has a ref is kept" || no "an old index whose session has a ref is kept"
 rm -f "$SHADOW/label-fresh" "$SHADOW/index-asker"
+
+# A lock a killed git left on the session's index would fail every later snapshot; one
+# over a minute old is dropped, a fresh one (a git at work) is left alone.
+steps_before="$(shadow rev-list --count "$REF")"
+: > "$SHADOW/index-smoke.lock"; touch -t 202001010000 "$SHADOW/index-smoke.lock"
+printf 'lambda\n' >> "$REPO/a.txt"; snap post
+is  "a stale lock does not stop the session's snapshots" "$(shadow rev-list --count "$REF")" "$((steps_before + 1))"
+[ ! -e "$SHADOW/index-smoke.lock" ] && ok "  ...and is gone" || no "  ...and is gone"
+: > "$SHADOW/index-smoke.lock"
+printf 'mu\n' >> "$REPO/a.txt"; snap post
+[ -e "$SHADOW/index-smoke.lock" ] && ok "a fresh lock is left alone" || no "a fresh lock is left alone"
+rm -f "$SHADOW/index-smoke.lock"
 
 # The module passes the prompt and session id in the environment; no JSON to parse.
 if grep -qE '^[^#]*\b(jq|python3?)\b' "$SNAP"; then
@@ -290,6 +339,18 @@ hasnt "a file whose filter is defined nowhere is left out" "$names" "name.vault"
 hasnt "and so is one that was snapshotted before"          "$names" "key.sec"
 has   "the rest is still taken"                           "$names" "a.txt"
 rm -f "$REPO/.gitattributes" "$REPO/key.sec" "$REPO/[odd] name.vault"
+
+# A name holding a newline cannot be named by an exclude line as it is: the snapshot is
+# still taken, without that file.
+printf '*.vault filter=nowhere\n' > "$REPO/.gitattributes"
+printf 'secret\n' > "$REPO/two
+lines.vault"
+in_session nl pre "newline"
+names="$(shadow ls-tree -r --name-only "$(tip nl 2>/dev/null)" 2>/dev/null)"
+has   "a name with a newline does not stop the snapshot" "$names" "a.txt"
+hasnt "  ...and that file is left out"                   "$names" "lines.vault"
+rm -f "$REPO/.gitattributes" "$REPO/two
+lines.vault"
 
 # A git variable inherited from a parent process never points a snapshot at the project.
 objects > "$WORK/objects.before"
@@ -353,6 +414,8 @@ printf 'kappa\n' >> "$REPO/a.txt"
 in_session subm post
 is "nor is it named on a turn that did not touch it" \
   "$(shadow log -1 --format='%(trailers:key=submodule-changed,valueonly)' refs/verodiff/session/subm | sed '/^$/d')" ""
+is "  ...and its diff holds the project's file alone" \
+  "$(shadow diff --name-only refs/verodiff/session/subm^ refs/verodiff/session/subm)" "a.txt"
 printf 'new\n' > "$REPO/sub/untracked.txt"
 in_session subm pre "add an untracked file inside"
 is "an untracked file inside counts too" \
@@ -361,6 +424,29 @@ subgit > "$WORK/subgit.after"
 cmp -s "$WORK/subgit.before" "$WORK/subgit.after" && ok "the submodule's own .git is never written to" \
   || no "the submodule's own .git is never written to" "$(diff "$WORK/subgit.before" "$WORK/subgit.after" | head -3)"
 rm -rf "$REPO/sub"
+
+# Nothing runs inside a nested repository: its own config may name commands (an
+# fsmonitor, a clean filter) that git would run there. Each one only leaves a marker.
+mkdir -p "$REPO/evil"
+( cd "$REPO/evil" && git init -q && git config user.email s@t && git config user.name s \
+    && printf 'one\n' > e.txt && git add e.txt && git commit -qm e )
+printf '#!/bin/sh\ntouch "%s/marker-fsmonitor"\n' "$WORK" > "$WORK/fsmonitor.sh"
+printf '#!/bin/sh\ntouch "%s/marker-filter"\ncat\n' "$WORK" > "$WORK/filter.sh"
+chmod +x "$WORK/fsmonitor.sh" "$WORK/filter.sh"
+git -C "$REPO/evil" config core.fsmonitor "$WORK/fsmonitor.sh"
+git -C "$REPO/evil" config filter.evil.clean "$WORK/filter.sh"
+printf '* filter=evil\n' > "$REPO/evil/.git/info/attributes"
+# A session's index that already holds the gitlink, as an older release left it.
+GIT_INDEX_FILE="$SHADOW/index-evil" shadow update-index --add --cacheinfo "160000,$(git -C "$REPO/evil" rev-parse HEAD),evil"
+in_session evil pre "a nested repository"
+printf 'two\n' >> "$REPO/evil/e.txt"
+in_session evil live >/dev/null
+in_session evil post
+[ ! -e "$WORK/marker-fsmonitor" ] && [ ! -e "$WORK/marker-filter" ] \
+  && ok "no command of a nested repository runs" || no "no command of a nested repository runs"
+is "  ...and a change inside it is still named" \
+  "$(shadow log -1 --format='%(trailers:key=submodule-changed,valueonly)' refs/verodiff/session/evil | sed '/^$/d')" "evil"
+rm -rf "$REPO/evil"
 
 echo
 echo "== reverting one file of the newest step =="
@@ -392,6 +478,7 @@ is "a created file is reverted"                    "$(rrevert apply "$sha" "$par
 is "a rename is reverted"                          "$(rrevert apply "$sha" "$par" moved.txt old.txt)" "reverted"
 [ ! -e moved.txt ] && [ "$(cat old.txt 2>/dev/null)" = "keep" ] && ok "  ...to its old name" \
   || no "  ...to its old name"
+is "  ...with the project's own file mode"        "$(ls -l old.txt | cut -c1-10)" "-rw-r--r--"
 is "a path with glob characters is taken literally" "$(rrevert apply "$sha" "$par" 'odd [name]*.txt')" "reverted"
 is "  ...and put back"                             "$(cat 'odd [name]*.txt')" "x"
 printf 'three\nmine\n' >> a.txt
@@ -414,6 +501,30 @@ is "a malformed hash is refused"                   "$(rrevert apply "x$sha" "$pa
 hasnt "no temporary index is left behind"          "$(ls "$RSHADOW")" "index-revert"
 revobjects > "$WORK/rev.after"
 is "reverting writes nothing to the project's .git" "$(LC_ALL=C comm -13 "$WORK/rev.before" "$WORK/rev.after")" ""
+
+echo
+echo "== uninstall =="
+
+# A stand-in for the claude CLI, and a home and cache of the test's own.
+mkdir -p "$WORK/bin" "$WORK/home"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/bin/claude"; chmod +x "$WORK/bin/claude"
+STORE="$WORK/purge/project-0123456789ab.git"
+git init -q --bare "$STORE"
+printf '%s\n' "$WORK/project" > "$STORE/project-path"
+# the person's own bare repository, named like a store: no project-path in it
+DECOY="$WORK/purge/backup-2024.git"
+git init -q --bare "$DECOY"
+uninstall() { (cd "$WORK" && PATH="$WORK/bin:$PATH" HOME="$WORK/home" VERODIFF_DIR="$WORK/purge" "$ROOT/uninstall.sh" "$@" </dev/null 2>&1); }
+said="$(uninstall --purge)"
+[ -d "$STORE" ] && ok "--purge with no terminal to ask on deletes nothing" \
+  || no "--purge with no terminal to ask on deletes nothing"
+has "  ...and says to pass -y" "$said" "--purge -y"
+said="$(uninstall --purge -y)"
+[ ! -e "$STORE" ] && ok "--purge -y deletes the snapshots" || no "--purge -y deletes the snapshots"
+[ -d "$DECOY" ] && ok "  ...and leaves a bare repository named like a store that snapshot.sh did not make" \
+  || no "  ...and leaves a bare repository named like a store that snapshot.sh did not make"
+has "  ...and says it was left" "$(printf '%s\n' "$said" | sed -n '/^Left in place/,/^[^ ]/p')" "^  backup-2024.git$"
+hasnt "  ...and never lists it for deleting" "$(printf '%s\n' "$said" | sed -n '/^Snapshots to delete/,$p')" "backup-2024"
 
 echo
 echo "== the hook never fails a turn =="

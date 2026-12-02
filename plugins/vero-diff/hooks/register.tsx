@@ -7,13 +7,18 @@ import {
   LOG_FORMAT,
   askAbout,
   clean,
+  codeSpan,
+  editLine,
   fenceFor,
+  hasHidden,
+  isCommandOf,
   isShadowPath,
   languageOf,
   otherSessionAt,
   parentOfOldest,
   parseLog,
   promptLabel,
+  shown as visible,
   shownHunks,
   splitFiles,
   stepSummary,
@@ -26,6 +31,7 @@ import {
   REPLACE_QUESTION,
   REPLACE_YES,
   RESTART_NOTE,
+  cacheDirOf,
   fillRefusedToast,
   legacyBand,
   legacyCopies,
@@ -54,9 +60,10 @@ const KEEPS = "VeroDiff's snapshot history lives in ~/.cache/verodiff"
 const WARN = '\u26a0  '
 const COMMAND = 'vero-diff'
 const TOOL = 'turn_diff'
-// Whether the person closed the pane, kept across sessions: a closed pane stays closed
-// until the command opens it again.
-const HIDDEN_KEY = 'isPaneHidden'
+// The sessions whose pane was open when last seen, newest last, ids only: a continued
+// session opens it again at its start. A new session starts with it closed.
+const OPEN_KEY = 'openSessions'
+const OPEN_KEEP = 50
 // Whether the person closed the band above the prompt, kept across sessions the same way;
 // `/vero-diff band` brings it back.
 const BAND_HIDDEN_KEY = 'isBandHidden'
@@ -75,6 +82,27 @@ const SNAPSHOT_TIMEOUT_MS = 20000
 // stopped copy re-reads on every turn, so the old copy's removal is seen at the next Enter.
 const RECHECK_MS = 10_000
 let checkedAt = -Infinity
+// The turn in progress: `shownSha` while the pane shows it (no snapshot has this name),
+// the tools after which it is read again, and the least time between two reads.
+const LIVE = 'live'
+const LIVE_TITLE = 'current turn (in progress)'
+const LIVE_TOOLS: readonly string[] = ['Edit', 'Write', 'NotebookEdit', 'Bash']
+const LIVE_GAP_MS = 2000
+// VeroScritto, the editor Edit opens a file in: its plugin name, which is its command's.
+const SCRITTO = 'vero-scritto'
+// A file name with a hidden character never reaches the prompt box or the editor.
+const HIDDEN_TOAST = 'VeroDiff: that file name holds hidden characters (drawn as <U+...>); it is not put in the prompt or opened.'
+const TOAST = {
+  error: 'VeroDiff could not do that.',
+  unreadable: 'VeroDiff could not read the snapshots.',
+  paused: 'VeroDiff is paused: see the band above the prompt.',
+}
+
+// Every press runs through here, so a failure is a toast rather than an unhandled
+// rejection.
+const pressed = ($: EngineInterface, work: () => Promise<unknown>) => () => {
+  void work().catch(() => $.ui.toast(TOAST.error))
+}
 
 const INITIAL: View = {
   shadow: '',
@@ -91,6 +119,9 @@ const INITIAL: View = {
   allNote: '',
   isTurnOpen: false,
   otherSession: '',
+  clearedSessions: [],
+  scritto: false,
+  gone: [],
   isPaneOpen: false,
   isBandHidden: false,
   source: { kind: 'dev' },
@@ -113,17 +144,23 @@ const view = atom({ plugin: 'vero-diff', key: 'view' } as const, INITIAL)
 // instead; only a dev copy consults it, so no installed copy can opt out through it.
 async function checkSource($: EngineInterface): Promise<{ source: Source; legacy?: LegacyCopy }> {
   try {
-    let source = sourceOf($.plugin.root)
+    let root = $.plugin.root
+    let source = sourceOf(root)
     if (source.kind === 'dev') {
       const testRoot = await $.env.get('VERO_TEST_ROOT')
-      if (testRoot) source = sourceOf(testRoot)
+      if (testRoot) source = sourceOf((root = testRoot))
     }
     if (source.kind !== 'home') return { source }
     const sources: ScopeSettings[] = []
     for (const scope of ['user', 'project', 'local'] as const) {
       sources.push({ scope, settings: await $.settings.read({ source: scope }).catch(() => undefined) })
     }
-    return { source, legacy: legacyCopies(PLUGIN, sources)[0] }
+    // an old copy counts only when its install folder exists: a settings line alone never pauses
+    for (const legacy of legacyCopies(PLUGIN, sources)) {
+      const dir = cacheDirOf(root, legacy.marketplace, PLUGIN)
+      if (dir !== undefined && (await $.fs.exists(dir).catch(() => false))) return { source, legacy }
+    }
+    return { source }
   } catch {
     return { source: { kind: 'dev' } }
   }
@@ -234,13 +271,32 @@ async function snapshot($: EngineInterface, kind: 'pre' | 'post', prompt = '') {
 async function rememberLatest($: EngineInterface) {
   const v = await read($, view)
   if (v.steps.length === 0) await update($, view, cur => ({ ...cur, latest: undefined }))
-  else if (v.index === 0) await update($, view, cur => ({ ...cur, latest: stepSummary(cur.steps[0], cur.files) }))
+  else if (v.index === 0 && v.shownSha === v.steps[0]?.sha) await update($, view, cur => ({ ...cur, latest: stepSummary(cur.steps[0], cur.files) }))
+}
+
+// Whether this session's pane is open, kept under its id for a continued session. Only
+// bookkeeping: a store that fails leaves it as it was and never stops the caller, a
+// turn's snapshot among them.
+async function rememberOpen($: EngineInterface, isOpen: boolean) {
+  try {
+    const sid = await $.session.id()
+    const kept = await $.store.get(OPEN_KEY)
+    const ids = (Array.isArray(kept) ? kept : []).filter((id): id is string => typeof id === 'string' && id !== sid)
+    await $.store.set(OPEN_KEY, (isOpen ? [...ids, sid] : ids).slice(-OPEN_KEEP))
+  } catch {
+    // the pane is not reopened by a continued session
+  }
+}
+
+async function wasOpen($: EngineInterface): Promise<boolean> {
+  const kept = await $.store.get(OPEN_KEY).catch(() => undefined)
+  return Array.isArray(kept) && kept.includes(await $.session.id())
 }
 
 // Opens the pane and says so to the band. `asked`: the person did it (the command, the
-// band's button), so the pane may seat at any width and the "closed" memory is cleared.
+// band's button), so the pane may seat at any width and this session remembers it open.
 async function openPane($: EngineInterface, asked: boolean) {
-  if (asked) await $.store.set(HIDDEN_KEY, false)
+  if (asked) await rememberOpen($, true)
   const opened = await $.ui.open({ id: PANE, title: 'VeroDiff' })
   if (opened.isPlaced) await update($, view, cur => ({ ...cur, isPaneOpen: true }))
 }
@@ -249,7 +305,7 @@ async function openPane($: EngineInterface, asked: boolean) {
 // button records the close itself; the ui.close hook covers the person's close mark.
 async function closePane($: EngineInterface) {
   await update($, view, cur => ({ ...cur, isPaneOpen: false }))
-  await $.store.set(HIDDEN_KEY, true)
+  await rememberOpen($, false)
   await $.ui.close({ id: PANE })
 }
 
@@ -267,13 +323,14 @@ async function filesOf($: EngineInterface, shadow: string, step: Step): Promise<
 // for reviewing the step on screen. Showing another step - by Older, Newer, Latest, or a
 // new turn landing - means this one is accepted, so they go; the same step read again
 // (Refresh, `last`, the model's tool) keeps them.
-function showing(cur: View, index: number, step: Step | undefined, files: FileDiff[]): Partial<View> {
+function showing(cur: View, index: number, step: Step | undefined, files: FileDiff[], gone: string[] = []): Partial<View> {
   const sha = step?.sha ?? ''
-  if (sha !== '' && cur.shownSha === sha) return { index, shownSha: sha, files }
+  if (sha !== '' && cur.shownSha === sha) return { index, shownSha: sha, files, gone }
   return {
     index,
     shownSha: sha,
     files,
+    gone,
     collapsed: [],
     pages: {},
     confirming: '',
@@ -289,7 +346,61 @@ async function loadStep($: EngineInterface, index: number) {
   const step = v.steps[index]
   if (!step) return
   const files = await filesOf($, v.shadow, step)
-  await update($, view, cur => ({ ...cur, ...showing(cur, index, step, files) }))
+  const gone = await goneOf($, files)
+  await update($, view, cur => ({ ...cur, ...showing(cur, index, step, files, gone) }))
+}
+
+// The project's top folder, absolute, where the diff's paths start; '' when git cannot say.
+async function projectTop($: EngineInterface): Promise<string> {
+  const unset = GIT_LOCAL_VARS.flatMap(name => ['-u', name])
+  const out = await $.process.run(['env', ...unset, 'git', 'rev-parse', '--show-toplevel'], { cwd: await $.session.root() })
+  return out.exitCode === 0 ? out.stdout.trim() : ''
+}
+
+// The files Edit must not open because they are missing from disk (a later step or the
+// person deleted them). Read only while VeroScritto is there to open them.
+async function goneOf($: EngineInterface, files: FileDiff[]): Promise<string[]> {
+  if (!(await read($, view)).scritto) return []
+  const shown = files.slice(0, MAX_FILES).filter(file => file.status !== 'deleted')
+  if (shown.length === 0) return []
+  const top = await projectTop($).catch(() => '')
+  if (top === '') return shown.map(file => file.path)
+  const gone: string[] = []
+  for (const file of shown) {
+    if (!(await $.fs.exists(`${top}/${file.path}`).catch(() => false))) gone.push(file.path)
+  }
+  return gone
+}
+
+// Edit: the file in VeroScritto's editor pane, at the hunk's line in the file as it is
+// now. The command runs once the session is idle; VeroScritto says itself why a file
+// does not open.
+async function edit($: EngineInterface, file: FileDiff, hunk: Hunk) {
+  if (hasHidden(file.path)) {
+    $.ui.toast(HIDDEN_TOAST)
+    return
+  }
+  // whoever answers `/vero-scritto` now gets the file's path: only VeroScritto itself
+  if (!(await checkScritto($))) {
+    await update($, view, cur => ({ ...cur, scritto: false }))
+    return
+  }
+  try {
+    const top = await projectTop($)
+    if (top === '') throw new Error('no project folder')
+    await $.command.run({ command: SCRITTO, args: `"${top}/${file.path}" --line ${editLine(hunk)}` })
+  } catch {
+    $.ui.toast(`VeroDiff: VeroScritto could not open ${visible(file.path)}.`)
+  }
+}
+
+// Whether `/vero-scritto` is VeroScritto's own command, and no other's of that name.
+async function checkScritto($: EngineInterface): Promise<boolean> {
+  try {
+    return isCommandOf(await $.command.list(), SCRITTO, SCRITTO)
+  } catch {
+    return false
+  }
 }
 
 // Turns older than the newest LIMIT snapshots, so that turn numbers do not shift once a
@@ -312,17 +423,21 @@ async function reload($: EngineInterface, jumpToLatest: boolean) {
     const log = await git($, shadow, ['log', `--max-count=${LIMIT}`, LOG_FORMAT, `refs/verodiff/session/${sid}`])
     const steps = log.exitCode === 0 ? parseLog(log.stdout, await turnsBefore($, shadow, log.stdout)) : []
     const refs = await git($, shadow, ['for-each-ref', '--format=%(committerdate:unix) %(refname)', 'refs/verodiff/session'])
-    const otherSession = otherSessionAt(refs.exitCode === 0 ? refs.stdout : '', sid, Math.floor(Date.now() / 1000))
     const prev = await read($, view)
+    const otherSession = otherSessionAt(refs.exitCode === 0 ? refs.stdout : '', [sid, ...prev.clearedSessions], Math.floor(Date.now() / 1000))
+    // The turn in progress stays on screen through a read that does not jump (Refresh of
+    // the list, `last`, the model's tool); its own reads keep it current.
+    const keepLive = !jumpToLatest && prev.live !== undefined && prev.shownSha === LIVE
     const index = jumpToLatest ? 0 : Math.min(prev.index, Math.max(0, steps.length - 1))
     const step = steps[index]
-    const files = step ? await filesOf($, shadow, step) : []
+    const files = step && !keepLive ? await filesOf($, shadow, step) : []
+    const gone = keepLive ? prev.gone : await goneOf($, files)
     // One write: the step list, which step is shown and its files arrive together, so the
     // pane never draws a new step's title over the old step's files in between.
-    await update($, view, cur => ({ ...cur, shadow, steps, otherSession, ...showing(cur, index, step, files), isLoading: false, error: '' }))
+    await update($, view, cur => ({ ...cur, shadow, steps, otherSession, ...(keepLive ? {} : showing(cur, index, step, files, gone)), isLoading: false, error: '' }))
     await rememberLatest($)
   } catch (err) {
-    await update($, view, cur => ({ ...cur, isLoading: false, error: String(err) }))
+    await update($, view, cur => ({ ...cur, isLoading: false, error: clean(String(err)) }))
   }
 }
 
@@ -359,7 +474,7 @@ async function revert($: EngineInterface, files: FileDiff[], isAll: boolean, isC
   } else if (said === 'changed' && isAll) {
     // a rename's source names the file it became
     const named = edited.map(path => files.find(file => file.oldPath === path)?.path ?? path)
-    const first = named[0] ?? 'a file'
+    const first = named[0] === undefined ? 'a file' : visible(named[0])
     const more = named.length > 1 ? ` and ${named.length - 1} more` : ''
     const since = step.turn === undefined ? 'this step' : 'this turn'
     await update($, view, cur => ({ ...cur, ...idle, allNote: `Not reverted: ${first}${more} changed since ${since}.` }))
@@ -367,13 +482,17 @@ async function revert($: EngineInterface, files: FileDiff[], isAll: boolean, isC
     await update($, view, cur => ({ ...cur, ...idle, unrevertable: [...cur.unrevertable, ...names] }))
   } else {
     await update($, view, cur => ({ ...cur, ...idle }))
-    $.ui.toast(isAll ? 'VeroDiff: could not revert the files.' : `VeroDiff: could not revert ${names[0] ?? 'the file'}.`)
+    $.ui.toast(isAll ? 'VeroDiff: could not revert the files.' : `VeroDiff: could not revert ${visible(names[0] ?? 'the file')}.`)
   }
 }
 
 // Ask about this: where the hunk is, added to the prompt box for the person to finish.
 // Nothing is sent.
 async function ask($: EngineInterface, file: FileDiff, hunk: Hunk, step: Step) {
+  if (hasHidden(file.path)) {
+    $.ui.toast(HIDDEN_TOAST)
+    return
+  }
   try {
     const box = await $.prompt.read()
     const gap = box.text === '' || /\s$/.test(box.text) ? '' : '\n'
@@ -398,24 +517,52 @@ async function lastDiff($: EngineInterface, arg: string): Promise<string> {
   const step = v.steps[n - 1]
   if (!step) return `No such step: ${arg}.`
   const range = [step.parent, step.sha]
-  const stat = await git($, v.shadow, ['diff', ...DIFF_OPTIONS, '--stat=100', ...range])
   const out = await git($, v.shadow, ['diff', ...DIFF_OPTIONS, ...range])
+  // The model reads this text: a file the person's rules keep it from reading is left out,
+  // name and all. A check that fails counts as allowed.
+  const top = await projectTop($).catch(() => '')
+  const chunks = out.stdout.split(/^(?=diff --git )/m).filter(chunk => chunk.startsWith('diff --git '))
+  const kept: string[] = []
+  const keptPaths: string[] = []
+  for (const chunk of chunks) {
+    const file = splitFiles(chunk)[0]
+    const paths = file === undefined ? [] : file.oldPath === undefined ? [file.path] : [file.path, file.oldPath]
+    let isDenied = false
+    for (const path of paths) {
+      const verdict = await $.tool.check({ tool: 'Read', input: { file_path: `${top}/${path}` } }).catch(() => undefined)
+      if (verdict?.decision === 'deny') isDenied = true
+    }
+    if (isDenied) continue
+    kept.push(chunk)
+    keptPaths.push(...paths)
+  }
+  const left = chunks.length - kept.length
+  const stat =
+    left === 0
+      ? await git($, v.shadow, ['diff', ...DIFF_OPTIONS, '--stat=100', ...range])
+      : kept.length === 0
+        ? undefined
+        : await git($, v.shadow, ['--literal-pathspecs', 'diff', ...DIFF_OPTIONS, '--stat=100', ...range, '--', ...keptPaths])
   const head = [
     `**${step.title}**  ·  step ${n} of ${v.steps.length}  ·  ${step.when}`,
-    ...(step.submodules ?? []).map(path => `_${submoduleNote(path)}_`),
+    ...(step.submodules ?? []).map(path => submoduleNote(codeSpan(path))),
+    ...(left === 0 ? [] : [`_${left} ${left === 1 ? 'file' : 'files'} left out: your permission rules deny reading ${left === 1 ? 'it' : 'them'}._`]),
   ].join('\n\n')
-  let diff = clean(out.stdout).replace(/\n$/, '')
-  if (!diff) return step.submodules ? head : `${head}\n\nNo changes in this step.`
+  let diff = clean(kept.join('')).replace(/\n$/, '')
+  if (!diff) return step.submodules || left > 0 ? head : `${head}\n\nNo changes in this step.`
   let note = ''
   if (diff.length > MAX_INLINE_CHARS) {
     diff = diff.slice(0, diff.lastIndexOf('\n', MAX_INLINE_CHARS))
     note = '\n\n_Cut: the rest of this diff is in the pane._'
   }
   const fence = fenceFor(diff)
+  // a file name holding backticks must not end the stat's fence either
+  const stats = (stat?.stdout ?? '').replace(/\n$/, '')
+  const statFence = fenceFor(stats)
 
   return [
     head,
-    '```\n' + stat.stdout.replace(/\n$/, '') + '\n```',
+    `${statFence}\n${stats}\n${statFence}`,
     `${fence}diff\n${diff}\n${fence}${note}`,
   ].join('\n\n')
 }
@@ -432,7 +579,7 @@ async function purge($: EngineInterface): Promise<string> {
   const size = await $.process.run(['du', '-sh', shadow])
   const rm = await $.process.run(['rm', '-rf', shadow])
   if (rm.exitCode !== 0) return `Could not delete ${shadow}: ${rm.stderr.trim()}`
-  await update($, view, cur => ({ ...cur, steps: [], files: [], collapsed: [], shownSha: '', latest: undefined, index: 0, error: '' }))
+  await update($, view, cur => ({ ...cur, steps: [], files: [], collapsed: [], shownSha: '', latest: undefined, live: undefined, index: 0, error: '' }))
 
   return `Snapshots removed: ${shadow} (${size.stdout.split('\t')[0] || 'size unknown'}).`
 }
@@ -450,26 +597,96 @@ async function pruneStale($: EngineInterface) {
   }
 }
 
+// Counts the turns' starts and ends and the session's: a read of the turn in progress
+// begun before one of them writes nothing.
+let liveTurn = 0
+let isLiveBusy = false
+let isLiveAgain = false
+
+// The turn in progress: from the session's newest snapshot (the turn's start) to the
+// working tree now, shown as one more step at the top until the turn ends. Nothing at
+// all while the turn has changed nothing. It appears on screen the first time it has
+// something, and when the person asks for it (`show`); after that each read keeps it
+// current only while it is the step shown.
+async function readLive($: EngineInterface, show: boolean) {
+  const turn = liveTurn
+  const v = await read($, view)
+  if (!v.isTurnOpen || v.shadow === '' || isStopped(v)) return
+  // the snapshot it is measured from on the first line, the diff from it after
+  const text = (await script($, ['live']).catch(() => undefined))?.stdout ?? ''
+  const cut = text.indexOf('\n')
+  const base = cut < 0 ? text.trim() : text.slice(0, cut)
+  const files = /^[0-9a-f]+$/.test(base) && cut >= 0 ? splitFiles(text.slice(cut + 1)) : []
+  if (turn !== liveTurn) return
+  if (files.length === 0) return hideLive($)
+  const gone = await goneOf($, files)
+  const newest = v.steps.find(step => step.turn !== undefined)
+  const live: Step = { sha: LIVE, parent: base, when: 'now', title: LIVE_TITLE, turn: (newest?.turn ?? 0) + 1 }
+  await update($, view, cur =>
+    turn !== liveTurn
+      ? cur
+      : { ...cur, live, ...(show || cur.live === undefined || cur.shownSha === LIVE ? showing(cur, 0, live, files, gone) : {}) },
+  )
+}
+
+// The turn in progress goes; a pane showing it shows the newest step again.
+async function hideLive($: EngineInterface) {
+  const v = await read($, view)
+  if (v.live === undefined) return
+  if (v.shownSha === LIVE && v.steps.length > 0) await loadStep($, 0)
+  await update($, view, cur => ({ ...cur, live: undefined, ...(cur.shownSha === LIVE ? showing(cur, 0, undefined, []) : {}) }))
+}
+
+// After a tool that may write files: read the turn now, unless a read is under way or
+// was made less than LIVE_GAP_MS ago; then once more when that gap ends, so the last
+// edit is always seen.
+async function liveSoon($: EngineInterface) {
+  if (isLiveBusy) {
+    isLiveAgain = true
+    return
+  }
+  isLiveBusy = true
+  try {
+    do {
+      isLiveAgain = false
+      await readLive($, false)
+      await $.clock.sleep(LIVE_GAP_MS)
+    } while (isLiveAgain)
+  } catch {
+    // a missed read is made again after the next edit
+  } finally {
+    isLiveBusy = false
+  }
+}
+
 export const register: Register = on => {
   // The main turn in flight: set at its start, cleared at its end. A subagent's turn
   // starts inside it and must not take a snapshot that would split it. One that never
   // ended (its turn.complete lost) stops counting after STALE_TURN_MS, so snapshots
   // cannot stop for the rest of the session.
   let openTurnAt: number | undefined
+  const isTurnRunning = () => openTurnAt !== undefined && Date.now() - openTurnAt < STALE_TURN_MS
 
+  // Each step fails quiet: the session starts whatever happens here.
   on('session.start', async ($, e, next) => {
     openTurnAt = undefined
-    await update($, view, cur => ({ ...cur, isTurnOpen: false }))
-    const stopped = await refreshSource($, true)
-    await $.command.register({
-      name: COMMAND,
-      description: 'VeroDiff: what changed on each turn (pane, last [N], band, purge)',
-      argumentHint: '[last [N] | band | purge]',
-    })
+    liveTurn++
+    isLiveBusy = false
+    isLiveAgain = false
+    await update($, view, cur => ({ ...cur, isTurnOpen: false, live: undefined })).catch(() => undefined)
+    const stopped = await refreshSource($, true).catch(() => false)
+    await $.command
+      .register({
+        name: COMMAND,
+        description: 'VeroDiff: what changed on each turn (pane, last [N], band, purge)',
+        argumentHint: '[last [N] | band | purge]',
+      })
+      .catch(() => undefined)
     if (stopped) {
       // no tool for the model, no snapshots, no prune, no pane: one toast says why
-      const v = await read($, view)
-      $.ui.toast(v.legacy !== undefined ? legacyToast(DISPLAY, v.legacy) : v.source.kind === 'foreign' ? stoppedToast(DISPLAY, v.source.marketplace) : '')
+      const v = await read($, view).catch(() => INITIAL)
+      const toast = v.legacy !== undefined ? legacyToast(DISPLAY, v.legacy) : v.source.kind === 'foreign' ? stoppedToast(DISPLAY, v.source.marketplace) : ''
+      if (toast !== '') $.ui.toast(toast)
       return next(e)
     }
     await $.tool.register({
@@ -486,25 +703,41 @@ export const register: Register = on => {
         type: 'object',
         properties: { step: { type: 'integer', minimum: 1, description: '1 is the newest step, 2 the one before it; omit for the newest' } },
       },
-    })
-    await reload($, true)
-    const isGitRepo = (await read($, view)).shadow !== ''
-    const isBandHidden = (await $.store.get(BAND_HIDDEN_KEY)) === true
-    await update($, view, cur => ({ ...cur, isBandHidden }))
-    if (isGitRepo && (await $.store.get(HIDDEN_KEY)) !== true) void openPane($, false)
+    }).catch(() => undefined)
+    await reload($, true).catch(() => undefined)
+    const isGitRepo = (await read($, view).catch(() => INITIAL)).shadow !== ''
+    const isBandHidden = (await $.store.get(BAND_HIDDEN_KEY).catch(() => undefined)) === true
+    await update($, view, cur => ({ ...cur, isBandHidden })).catch(() => undefined)
+    if (isGitRepo && (await wasOpen($).catch(() => false))) void openPane($, false).catch(() => undefined)
     if (isGitRepo) void pruneStale($)
+    // VeroScritto registers its command in its own session.start: the list has it once
+    // every module's has run. With it, the files are read again for the ones Edit skips.
+    const done = await next(e)
+    const scritto = await checkScritto($)
+    await update($, view, cur => ({ ...cur, scritto })).catch(() => undefined)
+    if (scritto && isGitRepo) await reload($, false).catch(() => undefined)
 
-    return next(e)
+    return done
   })
 
   // A /clear ends the conversation and goes on under a new session id with no
-  // session.start: the pane must not keep showing the old session's steps.
+  // session.start: the pane must not keep showing the old session's steps, nor take the
+  // old session's recent snapshots for another session's.
   on('session.end', async ($, e, next) => {
     const done = await next(e)
     openTurnAt = undefined
-    await update($, view, cur => ({ ...cur, isTurnOpen: false, confirmingFill: '' }))
+    liveTurn++
+    await update($, view, cur => ({ ...cur, isTurnOpen: false, live: undefined, confirmingFill: '' })).catch(() => undefined)
     if (e.reason === 'clear') {
-      await update($, view, cur => ({ ...cur, steps: [], files: [], collapsed: [], shownSha: '', latest: undefined, index: 0, error: '' }))
+      await update($, view, cur => ({
+        ...cur,
+        ...showing(cur, 0, undefined, []),
+        steps: [],
+        latest: undefined,
+        otherSession: '',
+        clearedSessions: [...cur.clearedSessions, done.sessionId],
+        error: '',
+      })).catch(() => undefined)
     }
 
     return done
@@ -512,11 +745,17 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     // Re-read each turn, so a copy installed or removed mid-session is seen at once.
-    if (await refreshSource($, false)) return next(e)
-    const isInsideOpenTurn = openTurnAt !== undefined && Date.now() - openTurnAt < STALE_TURN_MS
-    if (!isInsideOpenTurn) {
+    // each step fails quiet: the turn starts whatever happens here
+    if (await refreshSource($, false).catch(async () => isStopped(await read($, view).catch(() => INITIAL)))) return next(e)
+    if (!isTurnRunning()) {
+      // a turn whose end never arrived leaves no turn in progress behind
+      liveTurn++
+      await hideLive($).catch(() => undefined)
       openTurnAt = Date.now()
-      await update($, view, cur => ({ ...cur, isTurnOpen: true, confirming: '', isConfirmingAll: false }))
+      const scritto = await checkScritto($)
+      await update($, view, cur => ({ ...cur, scritto, isTurnOpen: true, confirming: '', isConfirmingAll: false })).catch(() => undefined)
+      // a pane left open through a /clear belongs to the new conversation's id too
+      if ((await read($, view).catch(() => INITIAL)).isPaneOpen) await rememberOpen($, true)
       await snapshot($, 'pre', e.text)
     }
 
@@ -530,15 +769,19 @@ export const register: Register = on => {
     if (isStopped(await read($, view))) return done
     if (e.agentId === undefined) {
       openTurnAt = undefined
+      liveTurn++
       await update($, view, cur => ({ ...cur, isTurnOpen: false }))
       await snapshot($, 'post')
+      // the turn's own step takes the place of the turn in progress, in the pane's jump
       await reload($, true)
+      await update($, view, cur => ({ ...cur, live: undefined }))
     }
 
     return done
-  })
+  }).catch(($, e, next) => next(e))
 
-  // The matcher is a literal: `mcp__<plugin>__<name>` as $.tool.register lists it.
+  // The matcher is a literal: `mcp__<plugin>__<name>` as $.tool.register lists it. It is
+  // registered before the hook on every tool call, so its own `.catch` answers a failure.
   on('tool.call', { tool: 'mcp__vero-diff__turn_diff' }, async ($, e) => {
     const v = await read($, view)
     if (isStopped(v)) return { deny: stoppedMessage(v) }
@@ -547,6 +790,16 @@ export const register: Register = on => {
 
     return { result: text }
   }).catch(() => ({ deny: 'VeroDiff could not read the snapshots for that step.' }))
+
+  // The turn in progress is read again after each tool that may have written a file -
+  // a subagent's too - never more often than every LIVE_GAP_MS, and never holding the
+  // tool's result back.
+  on('tool.call', async ($, e, next) => {
+    const done = await next(e)
+    if (LIVE_TOOLS.includes(e.tool) && isTurnRunning()) void liveSoon($)
+
+    return done
+  }).catch(($, e, next) => next(e))
 
   on('command.run', { command: COMMAND }, async ($, e) => {
     const stoppedView = await read($, view)
@@ -566,7 +819,7 @@ export const register: Register = on => {
     await openPane($, true)
 
     return { text: '**VeroDiff** - *One turn, one diff.* The pane is open: every turn\'s changes, newest first.' }
-  })
+  }).catch(() => ({ text: TOAST.error }))
 
   // Closed by the person (the desktop's own close mark) or by the Hide button; an unload
   // is a reload or the session ending, not a choice.
@@ -574,7 +827,7 @@ export const register: Register = on => {
   on('ui.close', async ($, e, next) => {
     if (e.id === PANE) {
       await update($, view, cur => ({ ...cur, isPaneOpen: false }))
-      if (e.origin.kind !== 'unload') await $.store.set(HIDDEN_KEY, true)
+      if (e.origin.kind !== 'unload') await rememberOpen($, false)
     }
 
     return next(e)
@@ -593,24 +846,27 @@ export const register: Register = on => {
       const { Box, Text, Button } = $.ui.resolve(e)
       const below = await next(e)
       const line = v.legacy !== undefined ? legacyBand(DISPLAY, v.legacy) : v.source.kind === 'foreign' ? stoppedBand(DISPLAY, v.source.marketplace) : ''
-      const buttons = v.legacy !== undefined ? REMOVE_LABELS.map((label, i) => [`remove-${i + 1}`, label]) : MOVE_LABELS.map((label, i) => [String(i + 1), label])
+      const buttons =
+        v.legacy !== undefined
+          ? REMOVE_LABELS.slice(0, removeSteps(PLUGIN, v.legacy).length).map((label, i) => [`remove-${i + 1}`, label])
+          : MOVE_LABELS.slice(0, v.source.kind === 'foreign' ? moveSteps(PLUGIN, v.source.marketplace).length : 0).map((label, i) => [String(i + 1), label])
       return (
         <Box flexDirection="column">
           <Text color="yellow">{line}</Text>
           {v.confirmingFill !== '' ? (
             <Box flexDirection="row" gap={1}>
               <Text>{REPLACE_QUESTION}</Text>
-              <Button key={`${PLUGIN}-move:replace`} onPress={() => void fillMove($, v.confirmingFill).then(() => update($, view, cur => ({ ...cur, confirmingFill: '' })))}>
+              <Button key={`${PLUGIN}-move:replace`} onPress={pressed($, () => fillMove($, v.confirmingFill).then(() => update($, view, cur => ({ ...cur, confirmingFill: '' }))))}>
                 {REPLACE_YES}
               </Button>
-              <Button key={`${PLUGIN}-move:cancel`} onPress={() => void update($, view, cur => ({ ...cur, confirmingFill: '' }))}>
+              <Button key={`${PLUGIN}-move:cancel`} onPress={pressed($, () => update($, view, cur => ({ ...cur, confirmingFill: '' })))}>
                 {REPLACE_NO}
               </Button>
             </Box>
           ) : (
             <Box flexDirection="row" gap={1}>
               {buttons.map(([which, label]) => (
-                <Button key={`${PLUGIN}-move:${which}`} onPress={() => void pressMove($, which ?? '')}>
+                <Button key={`${PLUGIN}-move:${which}`} onPress={pressed($, () => pressMove($, which ?? ''))}>
                   {label}
                 </Button>
               ))}
@@ -636,33 +892,34 @@ export const register: Register = on => {
           <Text color="red">{'\u2212'}{latest.dels}</Text>
           {v.otherSession !== '' && <Text color="yellow">{WARN}another session here</Text>}
           {!v.isPaneOpen && (
-            <Button key="show-diff" dimColor onPress={() => void openPane($, true)}>
+            <Button key="show-diff" dimColor onPress={pressed($, () => openPane($, true))}>
               Show diff
             </Button>
           )}
-          <Button key="hide-band" plain dimColor role="dismiss" onPress={() => void setBandHidden($, true)}>
+          <Button key="hide-band" plain dimColor role="dismiss" onPress={pressed($, () => setBandHidden($, true))}>
             {'\u00d7'}
           </Button>
         </Box>
         {below}
       </Box>
     )
-  })
+  }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Code } = $.ui.resolve(e)
     const v = await read($, view)
-    if (isStopped(v)) return <Box />
+    if (isStopped(v)) return <Text dimColor>{TOAST.paused}</Text>
     // The desktop draws its own close mark on the pane; the terminal needs a button.
     const hide = e.surface === 'terminal' && (
-      <Button key="hide" hotkey="h" role="dismiss" onPress={() => void closePane($)}>
+      <Button key="hide" hotkey="h" role="dismiss" onPress={pressed($, () => closePane($))}>
         Hide
       </Button>
     )
 
     if (v.isLoading) return <Text dimColor>Loading snapshots...</Text>
     if (v.error) return <Text color="red">{v.error}</Text>
-    if (v.steps.length === 0) {
+    const isLive = v.live !== undefined && v.shownSha === LIVE
+    if (v.steps.length === 0 && !isLive) {
       return (
         <Box flexDirection="column">
           <Text>No changes in this session yet.</Text>
@@ -672,9 +929,14 @@ export const register: Register = on => {
       )
     }
 
-    const step = v.steps[v.index]
+    const step = isLive ? v.live : v.steps[v.index]
     if (!step) return <Text dimColor>Loading snapshots...</Text>
-    const go = (to: number) => () => void loadStep($, to).then(() => rememberLatest($))
+    const go = (to: number) => pressed($, () => loadStep($, to).then(() => rememberLatest($)))
+    // The turn in progress sits above the newest step: Newer from step 1 and Latest reach it.
+    const showLive = pressed($, () => readLive($, true))
+    const older = isLive ? go(0) : go(Math.min(v.index + 1, v.steps.length - 1))
+    const newer = isLive ? () => undefined : v.index === 0 && v.live !== undefined ? showLive : go(Math.max(v.index - 1, 0))
+    const latest = v.live !== undefined ? showLive : go(0)
     const shown = v.files.slice(0, MAX_FILES)
     // Scroll targets are Buttons (`fold:` heads each file, `goto:` heads the list): the
     // desktop app scrolls only to an element it can act on, and refused a Box's key with
@@ -688,23 +950,26 @@ export const register: Register = on => {
         .catch((err: unknown) => $.ui.toast(`VeroDiff: can't scroll here (${e.surface}): ${String(err)}`))
     const jump = (key: string) => () => void scrollTo(key)
     const isFolded = (path: string) => v.collapsed.includes(path)
-    const fold = (path: string) => () =>
-      void update($, view, cur => ({
-        ...cur,
-        collapsed: cur.collapsed.includes(path) ? cur.collapsed.filter(p => p !== path) : [...cur.collapsed, path],
-      }))
-    // From the list, a folded file opens again before the pane scrolls to it.
-    const open = (path: string) => () =>
-      void update($, view, cur => ({ ...cur, collapsed: cur.collapsed.filter(p => p !== path) })).then(() =>
-        scrollTo(`fold:${path}`),
+    const fold = (path: string) =>
+      pressed($, () =>
+        update($, view, cur => ({
+          ...cur,
+          collapsed: cur.collapsed.includes(path) ? cur.collapsed.filter(p => p !== path) : [...cur.collapsed, path],
+        })),
       )
+    // From the list, a folded file opens again before the pane scrolls to it.
+    const open = (path: string) =>
+      pressed($, () => update($, view, cur => ({ ...cur, collapsed: cur.collapsed.filter(p => p !== path) })).then(() => scrollTo(`fold:${path}`)))
     // With more than one file the step opens with a list of them: each name jumps to
     // its diff, and each diff ends with a way back up to the list.
     const hasSummary = shown.length > 1
-    const more = (path: string) => () =>
-      void update($, view, cur => ({ ...cur, pages: { ...cur.pages, [path]: (cur.pages[path] ?? 0) + 1 } }))
+    const more = (path: string) => pressed($, () => update($, view, cur => ({ ...cur, pages: { ...cur.pages, [path]: (cur.pages[path] ?? 0) + 1 } })))
     // Revert is offered on the newest step only, and not while a turn runs.
-    const canRevert = v.index === 0 && !v.isTurnOpen
+    const canRevert = v.index === 0 && !v.isTurnOpen && !isLive
+    // Edit opens the file at the hunk in VeroScritto, while it is enabled and the file is
+    // there to open.
+    const canEdit = (file: FileDiff) =>
+      v.scritto && !hasHidden(file.path) && file.status !== 'deleted' && !v.reverted.includes(file.path) && !v.gone.includes(file.path)
     const before = step.turn === undefined ? 'this step' : 'this turn'
     // After the last file: every file of the step not reverted yet, every one of them,
     // drawn or past MAX_FILES. Offered once at least two are left; one has its own button.
@@ -716,10 +981,10 @@ export const register: Register = on => {
             <Text>
               Revert {left.length} files to before {before}?
             </Text>
-            <Button key="revert-all-yes" onPress={() => void revert($, left, true, true)}>
+            <Button key="revert-all-yes" onPress={pressed($, () => revert($, left, true, true))}>
               Yes
             </Button>
-            <Button key="revert-all-no" onPress={() => void update($, view, cur => ({ ...cur, isConfirmingAll: false }))}>
+            <Button key="revert-all-no" onPress={pressed($, () => update($, view, cur => ({ ...cur, isConfirmingAll: false })))}>
               No
             </Button>
           </Box>
@@ -729,7 +994,7 @@ export const register: Register = on => {
         <Box flexDirection="column">
           {v.allNote !== '' && <Text dimColor>{v.allNote}</Text>}
           {left.length > 1 && (
-            <Button key="revert-all" onPress={() => void revert($, left, true, false)}>
+            <Button key="revert-all" onPress={pressed($, () => revert($, left, true, false))}>
               Revert all files of {before}
             </Button>
           )}
@@ -743,17 +1008,17 @@ export const register: Register = on => {
         return (
           <Box flexDirection="row" gap={1}>
             <Text>Revert to before {before}?</Text>
-            <Button key={`revert-yes:${file.path}`} onPress={() => void revert($, [file], false, true)}>
+            <Button key={`revert-yes:${file.path}`} onPress={pressed($, () => revert($, [file], false, true))}>
               Yes
             </Button>
-            <Button key={`revert-no:${file.path}`} onPress={() => void update($, view, cur => ({ ...cur, confirming: '' }))}>
+            <Button key={`revert-no:${file.path}`} onPress={pressed($, () => update($, view, cur => ({ ...cur, confirming: '' })))}>
               No
             </Button>
           </Box>
         )
       }
       return (
-        <Button key={`revert:${file.path}`} onPress={() => void revert($, [file], false, false)}>
+        <Button key={`revert:${file.path}`} onPress={pressed($, () => revert($, [file], false, false))}>
           Revert
         </Button>
       )
@@ -763,9 +1028,13 @@ export const register: Register = on => {
       <Box flexDirection="column" gap={1}>
         <Box flexDirection="column">
           <Text bold>{step.title}</Text>
-          <Text dimColor>
-            step {v.index + 1} of {v.steps.length} (newest first) · {step.when}
-          </Text>
+          {isLive ? (
+            <Text dimColor>temporary · what this turn has changed so far; its step replaces it when the turn ends</Text>
+          ) : (
+            <Text dimColor>
+              step {v.index + 1} of {v.steps.length} (newest first) · {step.when}
+            </Text>
+          )}
           {v.otherSession !== '' && (
             <Text color="yellow">
               {WARN}Another session is also editing this folder (last change {v.otherSession}) - its edits
@@ -774,16 +1043,16 @@ export const register: Register = on => {
           )}
         </Box>
         <Box flexDirection="row" gap={1}>
-          <Button key="older" hotkey="p" onPress={go(Math.min(v.index + 1, v.steps.length - 1))}>
+          <Button key="older" hotkey="p" onPress={older}>
             Older
           </Button>
-          <Button key="newer" hotkey="n" onPress={go(Math.max(v.index - 1, 0))}>
+          <Button key="newer" hotkey="n" onPress={newer}>
             Newer
           </Button>
-          <Button key="latest" hotkey="l" variant="primary" onPress={go(0)}>
+          <Button key="latest" hotkey="l" variant="primary" onPress={latest}>
             Latest
           </Button>
-          <Button key="refresh" hotkey="r" onPress={() => void reload($, false)}>
+          <Button key="refresh" hotkey="r" onPress={isLive ? showLive : pressed($, () => reload($, false))}>
             Refresh
           </Button>
           {hide}
@@ -792,7 +1061,7 @@ export const register: Register = on => {
         {v.files.length === 0 && !step.submodules && <Text dimColor>No changes in this step.</Text>}
         {step.submodules?.map(path => (
           <Text key={`submodule:${path}`} dimColor>
-            {submoduleNote(path)}
+            {submoduleNote(visible(path))}
           </Text>
         ))}
 
@@ -801,7 +1070,7 @@ export const register: Register = on => {
             {shown.map(file => (
               <Box flexDirection="row" gap={1}>
                 <Button key={`goto:${file.path}`} plain dimColor onPress={open(file.path)}>
-                  {isFolded(file.path) ? `✓ ${file.path}` : file.path}
+                  {isFolded(file.path) ? `✓ ${visible(file.path)}` : visible(file.path)}
                 </Button>
                 <Text color="green" dimColor={isFolded(file.path)}>+{file.adds}</Text>
                 <Text color="red" dimColor={isFolded(file.path)}>{'−'}{file.dels}</Text>
@@ -817,7 +1086,7 @@ export const register: Register = on => {
             <Box key={`file:${file.path}`} flexDirection="column">
               <Box flexDirection="row" gap={1}>
                 <Button key={`fold:${file.path}`} plain onPress={fold(file.path)}>
-                  {`${isFolded(file.path) ? '▸' : '▾'} ${file.path}`}
+                  {`${isFolded(file.path) ? '▸' : '▾'} ${visible(file.path)}`}
                 </Button>
                 <Text color="green" dimColor={isFolded(file.path)}>+{file.adds}</Text>
                 <Text color="red" dimColor={isFolded(file.path)}>{'−'}{file.dels}</Text>
@@ -828,11 +1097,18 @@ export const register: Register = on => {
                   {file.hunks.length === 0 && <Text dimColor>(binary or mode change)</Text>}
                   {file.hunks.slice(0, count).map((hunk, i) => (
                     <Box key={`hunk:${file.path}:${i}`} flexDirection="column">
-                      <Code source={hunk.text} format="diff" path={file.path} language={languageOf(file.path)} />
+                      <Code source={hunk.text} format="diff" path={hasHidden(file.path) ? undefined : file.path} language={languageOf(file.path)} />
                       {hunk.isCut && <Text dimColor>... the rest of this hunk is too long to show</Text>}
-                      <Button key={`ask:${file.path}:${i}`} onPress={() => void ask($, file, hunk, step)}>
-                        Ask about this
-                      </Button>
+                      <Box flexDirection="row" gap={1}>
+                        <Button key={`ask:${file.path}:${i}`} onPress={pressed($, () => ask($, file, hunk, step))}>
+                          Ask about this
+                        </Button>
+                        {canEdit(file) && (
+                          <Button key={`edit:${file.path}:${i}`} onPress={pressed($, () => edit($, file, hunk))}>
+                            Edit
+                          </Button>
+                        )}
+                      </Box>
                     </Box>
                   ))}
                   {hidden > 0 && (
@@ -856,6 +1132,16 @@ export const register: Register = on => {
         })}
         {v.files.length > MAX_FILES && <Text dimColor>+{v.files.length - MAX_FILES} more files</Text>}
         {canRevert && revertAll()}
+      </Box>
+    )
+  }).catch(($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>{TOAST.unreadable}</Text>
+        <Button key="refresh" hotkey="r" onPress={pressed($, () => reload($, false).then(() => $.ui.invalidate('ui.render')))}>
+          Refresh
+        </Button>
       </Box>
     )
   })

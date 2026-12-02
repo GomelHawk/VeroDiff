@@ -58,8 +58,19 @@ export type View = {
   isTurnOpen: boolean
   // when another session last changed this working tree, as HH:MM; '' when none lately
   otherSession: string
+  // the sessions a /clear ended in this process: their recent snapshots are this
+  // conversation's past, never another session's
+  clearedSessions: string[]
   // the newest step for the band, whichever step the pane shows; absent with no steps
   latest?: StepSummary
+  // the turn running now, from its start to the working tree as it is: present while the
+  // turn has changed something; never one of `steps`, never a snapshot. Its `sha` is
+  // 'live', so `shownSha` says when the pane shows it
+  live?: Step
+  // whether VeroScritto is enabled, so each hunk offers Edit
+  scritto: boolean
+  // the shown step's files missing from disk: no Edit for them
+  gone: string[]
   // whether the pane is on screen, so the band offers to bring it back only when it is not
   isPaneOpen: boolean
   // whether the person closed the band; then it draws nothing until `/vero-diff band`
