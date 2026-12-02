@@ -17,6 +17,12 @@ yet, all mixed together. VeroDiff shows the changes of **each request on its own
 side-by-side comparison in a panel next to the chat, and lets you undo a request with one
 click. It keeps its records outside your project, so nothing in your folder changes.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/GomelHawk/VeroDiff/main/assets/promo.png"
+       alt="VeroDiff at work in Claude Code"
+       width="840">
+</p>
+
 ## What you get
 
 - **A panel beside the chat** with the changes of each request, newest first, in colour:
