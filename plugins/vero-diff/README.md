@@ -313,6 +313,7 @@ that goes into the conversation like any file Claude reads.
 | `No changes in this session yet.` | No request of this session has changed a file. Ask for an edit; it appears when Claude finishes. |
 | `/vero-diff` is not in the command list | Claude Code was not restarted after installing, or the plugin is disabled. Check `/plugin`. A dim `vero-diff: ...` line in the chat names a part that failed to load. |
 | `Not a git repository.` | VeroDiff compares files in a git repository; outside one there is nothing to record, and the panel does not open by itself. |
+| `VeroDiff could not run its script. It needs bash; on Windows that is Git for Windows.` | VeroDiff's helper is a bash script. On Windows install [Git for Windows](https://git-scm.com), which brings git and bash together, then restart Claude Code. |
 | The panel does not open by itself | A new session starts with it closed, and a continued one keeps it closed if you had closed it: press **Show diff** above the prompt, or type `/vero-diff`. In the terminal a continued session's panel also waits for a window at least 144 columns wide. |
 | `VeroDiff is paused` above the prompt | This copy was not installed from VeroPlugins, or an older copy is still installed. Press the buttons in that line one after another, then restart Claude Code. |
 | `VeroDiff: can't scroll here (...)` | Clicking a file name could not scroll the panel to that file. The text after the colon is the reason Claude Code gave; please report it with the name in the brackets. |
@@ -328,7 +329,9 @@ that goes into the conversation like any file Claude reads.
 ## Requirements
 
 Claude Code with plugin support (the terminal, or the desktop app's Code tab), git 2.22
-or newer, and bash - including the bash that macOS ships. Nothing else needs installing.
+or newer, and bash - including the bash that macOS ships. On Windows both come with
+[Git for Windows](https://git-scm.com); the desktop app does not bring them. Nothing else
+needs installing.
 
 ## Contributing
 

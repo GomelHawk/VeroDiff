@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.1 - 2026-12-03
+
+### Fixed
+
+- **Works in Claude Code on Windows, the desktop app included.** VeroDiff runs its
+  script, and git, inside the Git Bash that Claude Code uses, where it used to ask Windows
+  for `bash` and could be handed the one that starts WSL - the panel then said `Not a git
+  repository.` in every project. Git for Windows must be installed.
+- When bash cannot run the script, the panel says so (`VeroDiff could not run its script.
+  It needs bash; on Windows that is Git for Windows.`) instead of `Not a git repository.`
+
 ## 1.4.0 - 2026-12-02
 
 ### New

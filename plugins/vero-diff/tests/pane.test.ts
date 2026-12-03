@@ -73,6 +73,8 @@ type World = {
   isStateDenied?: boolean
   // `snapshot.sh where` throws this instead of answering
   whereFails?: string
+  // `snapshot.sh where` ends with this code: the bash could not run the script
+  whereExit?: number
   // the slash commands `$.command.list()` reports
   commands?: { name: string; description: string; source: 'builtin' | 'plugin' | 'user' | 'mcp'; plugin?: string }[]
 }
@@ -156,20 +158,25 @@ function fakeWorld(on: On, store: Record<string, unknown> = {}, world: World = {
   })
   on('process.run', ($, e) => {
     seen.ran.push([...e.argv])
-    const [cmd, , kind] = e.argv
+    // inside a named Git Bash the script is its first argument, and any other command line
+    // follows `-c <line> vero-diff`
+    const named = (world.env ?? {}).CLAUDE_CODE_GIT_BASH_PATH
+    const argv = named === undefined || e.argv[0] !== named ? e.argv : e.argv[1] === '-c' ? e.argv.slice(4) : ['bash', ...e.argv.slice(1)]
+    const [cmd, , kind] = argv
     if (cmd === 'bash' && kind === 'revert') {
       const answers = world.revert ?? { check: 'ok', apply: 'reverted' }
-      return ok(`${e.argv[3] === 'apply' ? answers.apply : answers.check}\n`)
+      return ok(`${argv[3] === 'apply' ? answers.apply : answers.check}\n`)
     }
     if (cmd === 'bash' && kind === 'live') {
       const [base = '', key = ''] = (world.live ?? '').split(' ')
       return ok(world.live === undefined ? '' : `${base}\n${(world.diffs ?? DIFFS)[key] ?? ''}`)
     }
     if (cmd === 'bash' && kind === 'where' && world.whereFails !== undefined) return { deny: world.whereFails } as never
+    if (cmd === 'bash' && kind === 'where' && world.whereExit !== undefined) return ok('', world.whereExit)
     if (cmd === 'bash') return ok(kind === 'where' ? `${shadow}\n` : '')
     if (cmd === 'du') return ok(`12K\t${shadow}\n`)
     // git runs as `env -u ... git --git-dir=<shadow> -c core.quotePath=false <subcommand> ...`
-    const git = e.argv.slice(e.argv.indexOf('git') + 1)
+    const git = argv.slice(argv.indexOf('git') + 1)
     if (git.includes('--show-toplevel')) return ok('/repo\n')
     const sub = git.find(arg => ['log', 'diff', 'rev-list', 'rev-parse', 'for-each-ref'].includes(arg))
     if (sub === 'for-each-ref') return ok(world.refs ?? '')
@@ -1272,6 +1279,27 @@ for (const surface of ['terminal', 'desktop'] as const) {
       // the submodule's name is inline code, not emphasis
       expect(text).toContain('Changes inside submodule ``s`ub_x_`` are not shown.')
       expect(text).not.toContain('_Changes inside')
+    })
+
+    test('where Claude Code names a Git Bash, the script and git run inside it', async ($, on) => {
+      const GIT_BASH = 'C:\\Program Files\\Git\\bin\\bash.exe'
+      const seen = fakeWorld(on, {}, { env: { CLAUDE_CODE_GIT_BASH_PATH: GIT_BASH }, shadow: 'C:/Users/me/.cache/verodiff/repo-634c87915f70.git' })
+      await $.session.start({ cwd: '/repo', surface, isInteractive: true })
+      const ui = await $.ui.mount({ plugin: 'vero-diff', surface, component: 'Pane', props: PROPS, requestId: 'vero-diff' })
+
+      expect(await ui.find({ type: 'Text', text: 'Not a git repository.' })).toBeUndefined()
+      expect(seen.ran.some(argv => argv[0] === GIT_BASH && argv[2] === 'where')).toBe(true)
+      expect(seen.ran.some(argv => argv[0] === GIT_BASH && argv[1] === '-c' && argv.includes('git'))).toBe(true)
+      expect(seen.ran.filter(argv => argv[0] !== GIT_BASH)).toEqual([])
+    })
+
+    test('a bash that cannot run the script: the pane says so, not that there is no repository', async ($, on) => {
+      fakeWorld(on, {}, { whereExit: 127 })
+      await $.session.start({ cwd: '/repo', surface, isInteractive: true })
+      const ui = await $.ui.mount({ plugin: 'vero-diff', surface, component: 'Pane', props: PROPS, requestId: 'vero-diff' })
+
+      expect(await ui.find({ type: 'Text', text: 'VeroDiff could not run its script. It needs bash; on Windows that is Git for Windows.' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: 'Not a git repository.' })).toBeUndefined()
     })
 
     test('a command that fails answers in one line', async ($, on) => {

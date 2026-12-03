@@ -44,7 +44,12 @@ elif command -v md5 >/dev/null 2>&1;   then key="$(printf '%s' "$TOP" | md5 -q |
 else key="$(printf '%s' "$TOP" | cksum | cut -d' ' -f1)"; fi
 SHADOW="$CACHE/$(basename "$TOP")-$key.git"
 
-[ "$KIND" = "where" ] && { printf '%s\n' "$SHADOW"; exit 0; }
+# The module hands this path to git and to rm: in Git Bash it is spelt the way Windows
+# programs read it too (C:/Users/...).
+if [ "$KIND" = "where" ]; then
+  if command -v cygpath >/dev/null 2>&1; then cygpath -m "$SHADOW"; else printf '%s\n' "$SHADOW"; fi
+  exit 0
+fi
 
 sid="$(printf '%s' "${VERODIFF_SESSION_ID:-}" | tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
 [ -n "$sid" ] || sid="default"

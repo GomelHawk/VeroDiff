@@ -86,15 +86,15 @@ done
 # VeroPlugins is the only marketplace: this repository publishes no catalog of its own,
 # every copy carries the shared source check, and nothing names another marketplace.
 # Temporary exception (CLAUDE.md, "The temporary marketplace file"): the old marketplace
-# file stays for releases 1.3.1 and 1.4.0, naming this plugin alone, so earlier installs
-# receive the move. Delete the file and this exception together in the release after.
+# file stays for release 1.3.1 and the 1.4 releases, naming this plugin alone, so earlier
+# installs receive the move. Delete the file and this exception together in 1.5.0.
 LEGACY="$ROOT/.claude-plugin/marketplace.json"
 LEGACY_NAME="verodiff-market""place"
 if [ ! -e "$LEGACY" ]; then
   ok "no marketplace.json at the root"
 elif grep -q "\"name\": \"$LEGACY_NAME\"" "$LEGACY" && [ "$(grep -c '"source":' "$LEGACY")" = 1 ] \
   && grep -q '"source": "./plugins/vero-diff"' "$LEGACY" && grep -q '"name": "vero-diff"' "$LEGACY"; then
-  ok "the temporary marketplace.json lists vero-diff alone (delete it after 1.4.0)"
+  ok "the temporary marketplace.json lists vero-diff alone (delete it in 1.5.0)"
 else
   no "no marketplace.json at the root" "VeroPlugins is the only marketplace; the temporary file may list vero-diff alone"
 fi

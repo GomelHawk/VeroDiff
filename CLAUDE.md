@@ -49,7 +49,7 @@ before VeroPlugins, kept for a while and nothing more: Claude Code loads one hoo
 per plugin name, the copy whose `enabledPlugins` key comes first, so a person who
 installed from the old marketplace runs that copy and never the VeroPlugins one while it
 is enabled. Only a release through the old marketplace can show them the move row. The
-file stays for releases 1.3.1 and 1.4.0; the release after deletes it, together with the
+file stays for release 1.3.1 and the 1.4 releases; 1.5.0 deletes it, together with the
 exception in `tests/smoke.sh` (`LEGACY`), the `Validate the temporary marketplace file`
 step in `ci.yml`, and the `vero-diff` line in VeroPlugins' `scripts/check-entries.sh`
 `legacy_marketplace()`, whose CI fails until the file and the line are gone together. Its descriptions point at VeroPlugins; no README, no
@@ -123,8 +123,14 @@ every gitlink off the index, and a session's `index-<sid>.lock` over a minute ol
 killed by the module's timeout) is removed before a snapshot's add. The script runs under
 `umask 077`, and a revert puts the caller's umask back before it writes files.
 
-**Who calls it.** The hooks module, through `$.process.run(['bash', snapshot.sh, ...])`
-(`script()` in `register.tsx`) with `cwd` and `CLAUDE_PROJECT_DIR` set to
+**Who calls it.** The hooks module, through `$.process.run([bash, snapshot.sh, ...])`
+(`script()` in `register.tsx`; `bash` is the Git Bash Claude Code names in
+`CLAUDE_CODE_GIT_BASH_PATH` on Windows, plain `bash` elsewhere - Windows' own `bash.exe`
+starts WSL, which cannot open the plugin's folder. With a Git Bash named, git and the
+other Unix tools the module runs (`env`, `du`, `rm`) go through it too, `unix()`, with
+`MSYS_NO_PATHCONV=1` so no argument is rewritten; `where` then prints the store as
+`C:/...` (`cygpath -m`), a spelling git and Git Bash both read. A script that does not
+end with 0 is a bash that could not run it: `NO_SCRIPT` in the pane) with `cwd` and `CLAUDE_PROJECT_DIR` set to
 `$.session.root()`: `pre` on `turn.start` (with the prompt, cut to 100 characters by
 `promptLabel()`), `post` on `turn.complete` of the main agent, then the pane reloads and
 the band above the prompt follows; `live` after a tool that may write files (see **The turn

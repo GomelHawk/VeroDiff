@@ -296,7 +296,7 @@ export function codeSpan(path: string): string {
 // Purge deletes only a path shaped the way snapshot.sh names a shadow repository,
 // <cache>/<project>-<key>.git under some absolute directory - never `/`, a relative
 // path, or what an empty variable would leave. The caller also checks it is a bare repo.
-export const isShadowPath = (path: string) => /^\/[^\n]*[^/\n]\/[^/\n]+-[0-9a-f]+\.git$/.test(path)
+export const isShadowPath = (path: string) => /^(?:\/|[A-Za-z]:\/)[^\n]*[^/\n]\/[^/\n]+-[0-9a-f]+\.git$/.test(path)
 
 // What a step says of a submodule that changed: its own work is not in any snapshot.
 export const submoduleNote = (path: string) => `Changes inside submodule ${path} are not shown.`

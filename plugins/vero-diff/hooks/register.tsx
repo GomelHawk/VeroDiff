@@ -232,15 +232,35 @@ async function pressMove($: EngineInterface, which: string) {
 async function script($: EngineInterface, args: string[], vars: Record<string, string> = {}) {
   const cwd = await $.session.root()
   const session = await $.session.id()
-  return $.process.run(['bash', `${$.plugin.root}/scripts/snapshot.sh`, ...args], {
+  return $.process.run([(await gitBash($)) ?? 'bash', `${$.plugin.root}/scripts/snapshot.sh`, ...args], {
     cwd,
     env: { CLAUDE_PROJECT_DIR: cwd, VERODIFF_SESSION_ID: session, ...vars },
     timeoutMs: SNAPSHOT_TIMEOUT_MS,
   })
 }
 
+// On Windows the script, and the Unix tools the module runs beside it (env, du, rm), exist
+// only inside Git Bash: the one Claude Code names (CLAUDE_CODE_GIT_BASH_PATH). Plain
+// `bash` there may be Windows' own bash.exe, which starts WSL. Nothing is named elsewhere.
+async function gitBash($: EngineInterface): Promise<string | undefined> {
+  return (await $.env.get('CLAUDE_CODE_GIT_BASH_PATH').catch(() => undefined)) || undefined
+}
+
+// A Unix command line, run as it is - or, where a Git Bash is named, inside it, with its
+// arguments as written (MSYS_NO_PATHCONV: no argument is rewritten as a path on its way to
+// git).
+async function unix($: EngineInterface, argv: string[], opts: { cwd?: string } = {}) {
+  const bash = await gitBash($)
+  return $.process.run(bash === undefined ? argv : [bash, '-c', 'export MSYS_NO_PATHCONV=1; exec "$@"', 'vero-diff', ...argv], opts)
+}
+
+// The script always exits 0: any other end is a bash that could not run it.
+const NO_SCRIPT = 'VeroDiff could not run its script. It needs bash; on Windows that is Git for Windows.'
+
 async function shadowOf($: EngineInterface): Promise<string> {
-  return (await script($, ['where'])).stdout.trim()
+  const out = await script($, ['where'])
+  if (out.exitCode !== 0) throw new Error(NO_SCRIPT)
+  return out.stdout.trim()
 }
 
 // The variables `git rev-parse --local-env-vars` lists. The child inherits Claude Code's
@@ -256,7 +276,7 @@ const GIT_LOCAL_VARS = [
 // Paths come back unquoted (core.quotePath=false), so a non-ASCII name reads as itself.
 async function git($: EngineInterface, shadow: string, args: string[]) {
   const unset = GIT_LOCAL_VARS.flatMap(name => ['-u', name])
-  return $.process.run(['env', ...unset, 'git', `--git-dir=${shadow}`, '-c', 'core.quotePath=false', ...args])
+  return unix($, ['env', ...unset, 'git', `--git-dir=${shadow}`, '-c', 'core.quotePath=false', ...args])
 }
 
 async function snapshot($: EngineInterface, kind: 'pre' | 'post', prompt = '') {
@@ -353,7 +373,7 @@ async function loadStep($: EngineInterface, index: number) {
 // The project's top folder, absolute, where the diff's paths start; '' when git cannot say.
 async function projectTop($: EngineInterface): Promise<string> {
   const unset = GIT_LOCAL_VARS.flatMap(name => ['-u', name])
-  const out = await $.process.run(['env', ...unset, 'git', 'rev-parse', '--show-toplevel'], { cwd: await $.session.root() })
+  const out = await unix($, ['env', ...unset, 'git', 'rev-parse', '--show-toplevel'], { cwd: await $.session.root() })
   return out.exitCode === 0 ? out.stdout.trim() : ''
 }
 
@@ -437,7 +457,7 @@ async function reload($: EngineInterface, jumpToLatest: boolean) {
     await update($, view, cur => ({ ...cur, shadow, steps, otherSession, ...(keepLive ? {} : showing(cur, index, step, files, gone)), isLoading: false, error: '' }))
     await rememberLatest($)
   } catch (err) {
-    await update($, view, cur => ({ ...cur, isLoading: false, error: clean(String(err)) }))
+    await update($, view, cur => ({ ...cur, isLoading: false, error: err instanceof Error && err.message === NO_SCRIPT ? NO_SCRIPT : clean(String(err)) }))
   }
 }
 
@@ -576,8 +596,8 @@ async function purge($: EngineInterface): Promise<string> {
   const bare = await git($, shadow, ['rev-parse', '--is-bare-repository'])
   if (bare.exitCode !== 0) return 'No snapshots for this project.'
   if (bare.stdout.trim() !== 'true') return `Refusing to delete ${shadow}: not a snapshot store.`
-  const size = await $.process.run(['du', '-sh', shadow])
-  const rm = await $.process.run(['rm', '-rf', shadow])
+  const size = await unix($, ['du', '-sh', shadow])
+  const rm = await unix($, ['rm', '-rf', shadow])
   if (rm.exitCode !== 0) return `Could not delete ${shadow}: ${rm.stderr.trim()}`
   await update($, view, cur => ({ ...cur, steps: [], files: [], collapsed: [], shownSha: '', latest: undefined, live: undefined, index: 0, error: '' }))
 

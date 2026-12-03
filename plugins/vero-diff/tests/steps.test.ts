@@ -414,10 +414,12 @@ describe('isShadowPath', () => {
   test('accepts the layout snapshot.sh writes', () => {
     expect(isShadowPath('/home/me/.cache/verodiff/VeroDiff-634c87915f70.git')).toBe(true)
     expect(isShadowPath('/tmp/x/cache/project-1234567890.git')).toBe(true)
+    // as Git Bash spells it for Windows programs
+    expect(isShadowPath('C:/Users/me/.cache/verodiff/VeroDiff-634c87915f70.git')).toBe(true)
   })
 
   test('refuses anything else', () => {
-    for (const path of ['', '/', '/.git', '-1.git', 'relative/p-1.git', '/home/me', '/home/me/.cache/verodiff'])
+    for (const path of ['', '/', '/.git', '-1.git', 'relative/p-1.git', '/home/me', '/home/me/.cache/verodiff', 'C:/', 'C:/p-1.git', 'C:\\Users\\me\\p-1.git'])
       expect(isShadowPath(path)).toBe(false)
   })
 })
