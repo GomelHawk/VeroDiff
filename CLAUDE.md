@@ -225,6 +225,14 @@ one, or one in `view.gone`: the shown step's paths `$.fs.exists` denies, read wi
 files (`goneOf()`) only while VeroScritto is enabled. VeroScritto toasts itself when it
 cannot open a file; a failed run toasts here.
 
+**Since the last turn.** With no turn open, `readLive()` reads the same `snapshot.sh live`
+as the person's own changes since the newest snapshot: a `view.live` step titled `since
+the last turn (your own changes)` with no `turn`, so Ask says `changed outside a turn` and
+there is no Revert. It is read only when asked for - the pane's Refresh (`show`), and
+after a Revert without taking the screen - and never by a timer; the next `turn.start`
+hides it, and that turn's `pre` snapshot records the changes. `/vero-diff last` and the
+model's tool never include it: what the person changed by hand is not handed to the model.
+
 **The turn in progress.** While a main turn runs, `view.live` is a step that is never in
 `view.steps`: sha `live` (`LIVE`), title `current turn (in progress)`, `parent` the
 session's newest snapshot (the turn's `pre`, or the snapshot before it when the tree had not
@@ -260,8 +268,10 @@ sits after the last file once at least two files are left unreverted, and passes
 of them - past `MAX_FILES` too - to one `snapshot.sh revert`. By the owner's decision it is
 **all or nothing**: the script checks every path before writing any, and a refusal names
 the first edited file in `view.allNote` (a rename's source mapped back to its new name).
-Per-file Revert stays beside it. `view.reverted`, `confirming`, `isConfirmingAll`,
-`allNote`, `pages` and `unrevertable` clear with the folds.
+Per-file Revert stays beside it. `confirming`, `isConfirmingAll`, `allNote`, `pages` and
+`unrevertable` clear with the folds; `view.reverted` is filled again from
+`view.revertedBy` (the reverted paths of each step, by its sha, for the session), so a
+step shown again still marks and folds the files that went back.
 
 **Another session.** `reload()` reads every session's ref date (`git for-each-ref`);
 `otherSessionAt()` returns HH:MM when another session's newest snapshot is under 15

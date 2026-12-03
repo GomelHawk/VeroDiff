@@ -668,6 +668,54 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(await ui.find({ key: 'revert:notes.md' })).toBeDefined()
     })
 
+    test('a reverted file stays marked when its step is shown again', async ($, on) => {
+      fakeWorld(on)
+      await $.session.start({ cwd: '/repo', surface, isInteractive: true })
+      const ui = await $.ui.mount({ plugin: 'vero-diff', surface, component: 'Pane', props: PROPS, requestId: 'vero-diff' })
+
+      await ui.press({ key: 'revert:a.txt' })
+      await ui.press({ key: 'revert-yes:a.txt' })
+      expect(await ui.find({ type: 'Text', text: '\u21ba reverted' })).toBeDefined()
+      await ui.press({ key: 'older' })
+      expect(await ui.find({ type: 'Text', text: '\u21ba reverted' })).toBeUndefined()
+      await ui.press({ key: 'latest' })
+      expect(await ui.find({ type: 'Text', text: '\u21ba reverted' })).toBeDefined()
+      expect(await ui.find({ key: 'revert:a.txt' })).toBeUndefined()
+      // the other file of the step can still be reverted
+      expect(await ui.find({ key: 'revert:notes.md' })).toBeDefined()
+    })
+
+    test('between turns Refresh shows what changed since the last turn; it never appears by itself', async ($, on) => {
+      const OWN = ['diff --git a/b.txt b/b.txt', '@@ -1,1 +1,1 @@', '-before', '+by hand', ''].join('\n')
+      const world: World = {}
+      const seen = fakeWorld(on, {}, world)
+      await $.session.start({ cwd: '/repo', surface, isInteractive: true })
+      const ui = await $.ui.mount({ plugin: 'vero-diff', surface, component: 'Pane', props: PROPS, requestId: 'vero-diff' })
+      const OUTSIDE = { type: 'Text', text: 'since the last turn (your own changes)' } as const
+
+      // nothing changed by hand: Refresh shows the newest step as before
+      await ui.press({ key: 'refresh' })
+      expect(await ui.find(OUTSIDE)).toBeUndefined()
+
+      world.live = 'c3 own'
+      world.diffs = { ...DIFFS, own: OWN }
+      expect(await ui.find(OUTSIDE)).toBeUndefined()
+      await ui.press({ key: 'refresh' })
+      expect(await ui.find(OUTSIDE)).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^not a turn/ })).toBeDefined()
+      expect(await ui.find({ key: 'file:b.txt' })).toBeDefined()
+      // not a step: no Revert on it, and the count of steps is the turns'
+      expect(await ui.find({ key: 'revert:b.txt' })).toBeUndefined()
+      await ui.press({ key: 'older' })
+      expect(await ui.find(OUTSIDE)).toBeUndefined()
+      expect(await ui.find({ type: 'Text', text: /^step 1 of 2/ })).toBeDefined()
+      // the next turn's start records it: it goes
+      await $.turn.start({ text: 'next', turnId: 't9' })
+      await seen.clock.settle()
+      await ui.press({ key: 'latest' })
+      expect(await ui.find(OUTSIDE)).toBeUndefined()
+    })
+
     test('Revert leaves a file edited since alone and says so', async ($, on) => {
       const seen = fakeWorld(on, {}, { revert: { check: 'changed', apply: 'changed' } })
       await $.session.start({ cwd: '/repo', surface, isInteractive: true })

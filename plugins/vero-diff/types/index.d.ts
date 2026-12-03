@@ -34,7 +34,8 @@ export type StepSummary = { what: string; count: string; adds: number; dels: num
 // What the pane draws. `shadow` is empty outside a git repository. `shownSha` is the
 // snapshot whose files are loaded; `collapsed`, `pages`, `confirming`, `reverted`,
 // `unrevertable`, `isConfirmingAll` and `allNote` hold what was done on that step only,
-// and empty the moment another step is shown.
+// and empty the moment another step is shown - but for the files reverted, which
+// `revertedBy` keeps for each step, so a step shown again still says which went back.
 export type View = {
   shadow: string
   steps: Step[]
@@ -48,6 +49,8 @@ export type View = {
   confirming: string
   // the paths put back as they were before the step
   reverted: string[]
+  // the same for every step reverted in this session, by the step's snapshot
+  revertedBy: Record<string, string[]>
   // the paths found edited since the step, which Revert would overwrite
   unrevertable: string[]
   // whether Revert all waits for Yes or No
@@ -65,7 +68,8 @@ export type View = {
   latest?: StepSummary
   // the turn running now, from its start to the working tree as it is: present while the
   // turn has changed something; never one of `steps`, never a snapshot. Its `sha` is
-  // 'live', so `shownSha` says when the pane shows it
+  // 'live', so `shownSha` says when the pane shows it. Between turns it is what changed
+  // since the last one (the person's own edits and reverts), with no `turn` number
   live?: Step
   // whether VeroScritto is enabled, so each hunk offers Edit
   scritto: boolean

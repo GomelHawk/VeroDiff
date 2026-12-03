@@ -160,11 +160,16 @@ line above the prompt do not count it, and when Claude finishes, the finished re
 its place. **Older** goes from it to the newest finished request, **Newer** and **Latest**
 come back to it. A request that has changed nothing yet adds nothing to the panel.
 
+Between requests, what you change yourself - an edit by hand, a file you reverted - is
+not part of any request. **Refresh** shows it as **since the last turn (your own
+changes)**, marked *not a turn*; it never opens by itself. When your next request starts,
+it is recorded as `edits outside a turn` and this view goes.
+
 ### Undoing a request
 
 **Revert** beside a file's name puts that file back as it was before the request. It asks
 first - *Revert to before this turn?* **Yes** / **No** - and the file then shows
-`↺ reverted`. A file the request created is deleted, a renamed one gets its old name back.
+`↺ reverted`, also when you look at another request and come back. A file the request created is deleted, a renamed one gets its old name back.
 It is offered on the newest request only, and not while Claude is still working: an older
 request's files may have been changed again since. A file that was edited after the
 request, by you or by the next request, is left alone and marked `changed since - not

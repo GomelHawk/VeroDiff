@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.2 - 2026-12-03
+
+### New
+
+- **Your own changes between requests.** **Refresh** shows what you changed yourself since
+  the last request - an edit by hand, a file you reverted - as **since the last turn (your
+  own changes)**. It is not a request: it has no Revert, and Claude is not shown it.
+
+### Fixed
+
+- A reverted file stays marked `↺ reverted` when you look at another request and come back.
+
 ## 1.4.1 - 2026-12-03
 
 ### Fixed

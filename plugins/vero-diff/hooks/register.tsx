@@ -86,6 +86,7 @@ let checkedAt = -Infinity
 // the tools after which it is read again, and the least time between two reads.
 const LIVE = 'live'
 const LIVE_TITLE = 'current turn (in progress)'
+const OUTSIDE_TITLE = 'since the last turn (your own changes)'
 const LIVE_TOOLS: readonly string[] = ['Edit', 'Write', 'NotebookEdit', 'Bash']
 const LIVE_GAP_MS = 2000
 // VeroScritto, the editor Edit opens a file in: its plugin name, which is its command's.
@@ -114,6 +115,7 @@ const INITIAL: View = {
   pages: {},
   confirming: '',
   reverted: [],
+  revertedBy: {},
   unrevertable: [],
   isConfirmingAll: false,
   allNote: '',
@@ -339,22 +341,25 @@ async function filesOf($: EngineInterface, shadow: string, step: Step): Promise<
   return splitFiles(out.stdout)
 }
 
-// The fields that show one step, as a single write. Folding, Show more and Revert are
-// for reviewing the step on screen. Showing another step - by Older, Newer, Latest, or a
-// new turn landing - means this one is accepted, so they go; the same step read again
-// (Refresh, `last`, the model's tool) keeps them.
+// The fields that show one step, as a single write. Folding, Show more and Revert's
+// question are for reviewing the step on screen. Showing another step - by Older, Newer,
+// Latest, or a new turn landing - means this one is accepted, so they go; the same step
+// read again (Refresh, `last`, the model's tool) keeps them. The files a Revert put back
+// stay marked whenever their step is shown (`revertedBy`).
 function showing(cur: View, index: number, step: Step | undefined, files: FileDiff[], gone: string[] = []): Partial<View> {
   const sha = step?.sha ?? ''
   if (sha !== '' && cur.shownSha === sha) return { index, shownSha: sha, files, gone }
+  // what was reverted on this step earlier in the session is still reverted, and folded
+  const reverted = cur.revertedBy[sha] ?? []
   return {
     index,
     shownSha: sha,
     files,
     gone,
-    collapsed: [],
+    collapsed: reverted,
     pages: {},
     confirming: '',
-    reverted: [],
+    reverted,
     unrevertable: [],
     isConfirmingAll: false,
     allNote: '',
@@ -484,13 +489,20 @@ async function revert($: EngineInterface, files: FileDiff[], isAll: boolean, isC
   if (said === 'ok') {
     await update($, view, cur => ({ ...cur, ...idle, allNote: '', ...(isAll ? { isConfirmingAll: true } : { confirming: names[0] ?? '' }) }))
   } else if (said === 'reverted') {
-    await update($, view, cur => ({
-      ...cur,
-      ...idle,
-      allNote: isAll ? `\u21ba All files of this ${step.turn === undefined ? 'step' : 'turn'} reverted` : cur.allNote,
-      reverted: [...cur.reverted, ...names.filter(path => !cur.reverted.includes(path))],
-      collapsed: [...cur.collapsed, ...names.filter(path => !cur.collapsed.includes(path))],
-    }))
+    await update($, view, cur => {
+      const reverted = [...cur.reverted, ...names.filter(path => !cur.reverted.includes(path))]
+      return {
+        ...cur,
+        ...idle,
+        allNote: isAll ? `\u21ba All files of this ${step.turn === undefined ? 'step' : 'turn'} reverted` : cur.allNote,
+        reverted,
+        revertedBy: { ...cur.revertedBy, [step.sha]: reverted },
+        collapsed: [...cur.collapsed, ...names.filter(path => !cur.collapsed.includes(path))],
+      }
+    })
+    // the revert is a change of the person's own: the pane can show it, without leaving
+    // the step it was made on
+    await readLive($, false).catch(() => undefined)
   } else if (said === 'changed' && isAll) {
     // a rename's source names the file it became
     const named = edited.map(path => files.find(file => file.oldPath === path)?.path ?? path)
@@ -628,10 +640,14 @@ let isLiveAgain = false
 // all while the turn has changed nothing. It appears on screen the first time it has
 // something, and when the person asks for it (`show`); after that each read keeps it
 // current only while it is the step shown.
+// Between turns the same read is what changed since the last turn - the person's own
+// edits and reverts, which no turn holds until the next one starts and records them. It
+// is read when asked for (Refresh, a Revert) and never takes the screen by itself.
 async function readLive($: EngineInterface, show: boolean) {
   const turn = liveTurn
   const v = await read($, view)
-  if (!v.isTurnOpen || v.shadow === '' || isStopped(v)) return
+  if (v.shadow === '' || isStopped(v)) return
+  const isOutside = !v.isTurnOpen
   // the snapshot it is measured from on the first line, the diff from it after
   const text = (await script($, ['live']).catch(() => undefined))?.stdout ?? ''
   const cut = text.indexOf('\n')
@@ -641,11 +657,13 @@ async function readLive($: EngineInterface, show: boolean) {
   if (files.length === 0) return hideLive($)
   const gone = await goneOf($, files)
   const newest = v.steps.find(step => step.turn !== undefined)
-  const live: Step = { sha: LIVE, parent: base, when: 'now', title: LIVE_TITLE, turn: (newest?.turn ?? 0) + 1 }
+  const live: Step = isOutside
+    ? { sha: LIVE, parent: base, when: 'now', title: OUTSIDE_TITLE }
+    : { sha: LIVE, parent: base, when: 'now', title: LIVE_TITLE, turn: (newest?.turn ?? 0) + 1 }
   await update($, view, cur =>
-    turn !== liveTurn
+    turn !== liveTurn || cur.isTurnOpen === isOutside
       ? cur
-      : { ...cur, live, ...(show || cur.live === undefined || cur.shownSha === LIVE ? showing(cur, 0, live, files, gone) : {}) },
+      : { ...cur, live, ...(show || cur.shownSha === LIVE || (!isOutside && cur.live === undefined) ? showing(cur, 0, live, files, gone) : {}) },
   )
 }
 
@@ -1049,7 +1067,11 @@ export const register: Register = on => {
         <Box flexDirection="column">
           <Text bold>{step.title}</Text>
           {isLive ? (
-            <Text dimColor>temporary · what this turn has changed so far; its step replaces it when the turn ends</Text>
+            <Text dimColor>
+              {step.turn === undefined
+                ? 'not a turn · your own edits and reverts since the last turn; the next turn records them as it starts'
+                : 'temporary · what this turn has changed so far; its step replaces it when the turn ends'}
+            </Text>
           ) : (
             <Text dimColor>
               step {v.index + 1} of {v.steps.length} (newest first) · {step.when}
@@ -1072,7 +1094,7 @@ export const register: Register = on => {
           <Button key="latest" hotkey="l" variant="primary" onPress={latest}>
             Latest
           </Button>
-          <Button key="refresh" hotkey="r" onPress={isLive ? showLive : pressed($, () => reload($, false))}>
+          <Button key="refresh" hotkey="r" onPress={isLive ? showLive : pressed($, () => reload($, false).then(() => (v.isTurnOpen ? undefined : readLive($, true))))}>
             Refresh
           </Button>
           {hide}
